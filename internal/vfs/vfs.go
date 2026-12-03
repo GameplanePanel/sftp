@@ -79,6 +79,10 @@ type FS struct {
 	loaded   bool
 	servers  []apiclient.ServerRef
 	loadedAt time.Time
+
+	// statMu guards stats, the entries of recent listings (statcache.go).
+	statMu sync.Mutex
+	stats  map[string]cachedStat
 }
 
 // New returns the file system for session. The session token is used for
@@ -341,6 +345,9 @@ func (f *FS) statLocation(ctx context.Context, loc location) (fileInfo, error) {
 	case kindServer:
 		return f.virtualInfo(loc.server), nil
 	default:
+		if info, ok := f.cachedInfo(loc, statCacheTTL); ok {
+			return info, nil
+		}
 		e, err := f.filesFor(loc).Stat(ctx, loc.rest)
 		if err != nil {
 			return fileInfo{}, f.fail("stat", err)
@@ -413,6 +420,7 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 			}
 			out = append(out, info)
 		}
+		f.rememberListing(loc, out)
 		return sortInfos(out), nil
 	}
 }
