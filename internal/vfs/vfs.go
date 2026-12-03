@@ -139,6 +139,7 @@ const (
 
 // location is a resolved path.
 type location struct {
+	uid       string
 	kind      kind
 	namespace string
 	server    string
@@ -158,7 +159,7 @@ func (l location) writable() bool { return l.kind == kindRemote && l.rest != "/"
 // sameServer reports whether two locations live in the same server.
 func (l location) sameServer(o location) bool {
 	return l.kind == kindRemote && o.kind == kindRemote &&
-		l.namespace == o.namespace && l.server == o.server
+		l.namespace == o.namespace && l.server == o.server && l.uid == o.uid
 }
 
 // splitParts returns the components of a clean absolute path.
@@ -190,7 +191,7 @@ func (f *FS) resolve(ctx context.Context, p string) (location, error) {
 		return location{}, sftp.ErrSSHFxNoSuchFile
 	}
 	if f.target != nil {
-		return location{kind: kindRemote, namespace: f.target.Namespace, server: f.target.Server, rest: clean}, nil
+		return location{kind: kindRemote, namespace: f.target.Namespace, server: f.target.Server, uid: f.target.UID, rest: clean}, nil
 	}
 	parts := splitParts(clean)
 	if len(parts) == 0 {
@@ -218,17 +219,17 @@ func (f *FS) resolve(ctx context.Context, p string) (location, error) {
 
 // serverLocation resolves a server and the rest of the path below it.
 func (f *FS) serverLocation(ctx context.Context, ns, server string, rest []string) (location, error) {
-	ok, err := f.hasServer(ctx, ns, server)
+	ref, err := f.findServer(ctx, ns, server)
 	if err != nil {
 		return location{}, f.fail("servers", err)
 	}
-	if !ok {
+	if ref == nil {
 		return location{}, sftp.ErrSSHFxNoSuchFile
 	}
 	if len(rest) == 0 {
-		return location{kind: kindServer, namespace: ns, server: server, rest: "/"}, nil
+		return location{kind: kindServer, namespace: ns, server: server, uid: ref.UID, rest: "/"}, nil
 	}
-	return location{kind: kindRemote, namespace: ns, server: server, rest: "/" + strings.Join(rest, "/")}, nil
+	return location{kind: kindRemote, namespace: ns, server: server, uid: ref.UID, rest: "/" + strings.Join(rest, "/")}, nil
 }
 
 // resolveWrite is resolve for a path that will be changed. Dotted names are
@@ -243,6 +244,11 @@ func (f *FS) resolveWrite(ctx context.Context, p string) (location, error) {
 	}
 	if !loc.writable() {
 		return location{}, sftp.ErrSSHFxPermissionDenied
+	}
+	if loc.uid != "" {
+		// This API evaluates each operation and path. A server-level upload
+		// hint cannot decide mkdir, rename, delete, or an existing-file write.
+		return loc, nil
 	}
 	readOnly, err := f.serverReadOnly(ctx, loc.namespace, loc.server)
 	if err != nil {
@@ -289,19 +295,18 @@ func (f *FS) inventory(ctx context.Context, force bool) ([]apiclient.ServerRef, 
 	return list, nil
 }
 
-// hasServer reports whether the session may reach ns/server. Tree logins
-// only; target logins never call this.
-func (f *FS) hasServer(ctx context.Context, ns, server string) (bool, error) {
+// findServer resolves the tree's current inventory selection and UID.
+func (f *FS) findServer(ctx context.Context, ns, server string) (*apiclient.ServerRef, error) {
 	list, err := f.inventory(ctx, false)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	for _, s := range list {
 		if s.Namespace == ns && s.Server == server {
-			return true, nil
+			return &s, nil
 		}
 	}
-	return false, nil
+	return nil, nil
 }
 
 // hasNamespace reports whether any reachable server is in a namespace other
@@ -321,7 +326,7 @@ func (f *FS) hasNamespace(ctx context.Context, ns string) (bool, error) {
 
 // filesFor returns the API file handle for a remote location.
 func (f *FS) filesFor(loc location) *apiclient.Files {
-	return f.api.Files(f.token, loc.namespace, loc.server)
+	return f.api.Files(f.token, loc.namespace, loc.server).ForUID(loc.uid)
 }
 
 // virtualInfo describes a synthetic directory.

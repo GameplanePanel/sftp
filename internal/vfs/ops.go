@@ -131,7 +131,7 @@ func (f *FS) mkdir(ctx context.Context, p string) error {
 		return err
 	}
 	files := f.filesFor(loc)
-	_, err = files.Stat(ctx, loc.rest)
+	_, err = files.Probe(ctx, loc.rest, "mkdir")
 	switch {
 	case err == nil:
 		return failure("file exists")
@@ -149,7 +149,7 @@ func (f *FS) rmdir(ctx context.Context, p string) error {
 		return err
 	}
 	files := f.filesFor(loc)
-	e, err := files.Stat(ctx, loc.rest)
+	e, err := files.Probe(ctx, loc.rest, "delete")
 	if err != nil {
 		return f.fail("rmdir", err)
 	}
@@ -166,7 +166,7 @@ func (f *FS) remove(ctx context.Context, p string) error {
 		return err
 	}
 	files := f.filesFor(loc)
-	e, err := files.Stat(ctx, loc.rest)
+	e, err := files.Probe(ctx, loc.rest, "delete")
 	if err != nil {
 		return f.fail("remove", err)
 	}

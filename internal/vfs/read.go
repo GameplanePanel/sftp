@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
 	"github.com/pkg/sftp"
@@ -27,7 +28,7 @@ func (f *FS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		return nil, failure("too many concurrent transfers")
 	}
 	files := f.filesFor(loc)
-	e, err := files.Stat(ctx, loc.rest)
+	e, err := files.Probe(ctx, loc.rest, "read")
 	if err != nil {
 		release()
 		return nil, f.fail("read stat", err)
@@ -43,6 +44,8 @@ func (f *FS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		path:    loc.rest,
 		size:    e.Size,
 		release: release,
+		pinned:  loc.uid != "",
+		checked: time.Now(),
 	}, nil
 }
 
@@ -50,6 +53,8 @@ func (f *FS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 // the open body. A read at any other offset reopens the download there with
 // a Range request. The file is never buffered whole.
 type readerAt struct {
+	pinned  bool
+	checked time.Time
 	ctx     context.Context
 	fs      *FS
 	files   *apiclient.Files
@@ -94,6 +99,17 @@ func (r *readerAt) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if len(p) == 0 {
 		return 0, nil
+	}
+	// Buffers can survive a slow client's idle period. Check the UID and
+	// current read/download/transport grants before serving those bytes.
+	if r.pinned && time.Since(r.checked) >= time.Second {
+		if _, err := r.files.Probe(r.ctx, r.path, "read"); err != nil {
+			r.dropCur()
+			r.held = nil
+			r.heldBytes = 0
+			return 0, r.fs.fail("read", err)
+		}
+		r.checked = time.Now()
 	}
 	if r.takeHeld(p, off) {
 		return len(p), nil

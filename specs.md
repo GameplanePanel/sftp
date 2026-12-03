@@ -10,6 +10,7 @@ Optional SFTP endpoint, one per cluster, that gives users SFTP access to the fil
 
 - Accept SSH connections, authenticate them through the API, and serve the SFTP subsystem and nothing else.
 - Present the servers a user may reach as a folder tree, translate SFTP operations into API file calls, and map API errors to SFTP statuses.
+- When the API provides a server UID, pin each file handle, retry and target login to that UID. Open and mutation probes request the file operation they serve. This lets the API return the type or size needed for that operation while keeping standalone metadata inspection separate. Recheck buffered reads after idle periods. Older APIs supply the original stat and write-hint contract.
 - Close connections whose API session was revoked, cap sessions and transfers per user, and expose Prometheus metrics.
 
 ## Non-goals / boundaries
