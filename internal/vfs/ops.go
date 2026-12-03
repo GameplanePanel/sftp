@@ -121,6 +121,8 @@ func (f *FS) rename(ctx context.Context, from, to string, overwrite bool) error 
 	if !src.sameServer(dst) {
 		return sftp.ErrSSHFxOpUnsupported
 	}
+	defer f.forget(src)
+	defer f.forget(dst)
 	return f.fail("rename", f.filesFor(src).Rename(ctx, src.rest, dst.rest, overwrite))
 }
 
@@ -138,6 +140,7 @@ func (f *FS) mkdir(ctx context.Context, p string) error {
 	case !errors.Is(err, apiclient.ErrNotFound):
 		return f.fail("mkdir", err)
 	}
+	defer f.forget(loc)
 	return f.fail("mkdir", files.Mkdir(ctx, loc.rest))
 }
 
@@ -156,22 +159,33 @@ func (f *FS) rmdir(ctx context.Context, p string) error {
 	if !e.Dir {
 		return failure("not a directory")
 	}
+	defer f.forget(loc)
 	return f.fail("rmdir", files.Delete(ctx, loc.rest))
 }
 
-// remove deletes a file. A directory is refused; use Rmdir for those.
+// remove deletes a file. A directory is refused; use Rmdir for those. A path
+// this connection listed recently is checked against that listing instead of
+// a stat call, so removing many files (a globbed "rm *") costs one API call
+// per file.
 func (f *FS) remove(ctx context.Context, p string) error {
 	loc, err := f.resolveWrite(ctx, p)
 	if err != nil {
 		return err
 	}
 	files := f.filesFor(loc)
-	e, err := files.Stat(ctx, loc.rest)
-	if err != nil {
-		return f.fail("remove", err)
+	isDir := false
+	if info, ok := f.cachedInfo(loc, removeCacheTTL); ok {
+		isDir = info.IsDir()
+	} else {
+		e, err := files.Stat(ctx, loc.rest)
+		if err != nil {
+			return f.fail("remove", err)
+		}
+		isDir = e.Dir
 	}
-	if e.Dir {
+	if isDir {
 		return failure("is a directory")
 	}
+	defer f.forget(loc)
 	return f.fail("remove", files.Delete(ctx, loc.rest))
 }
