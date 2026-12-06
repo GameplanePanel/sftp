@@ -578,6 +578,19 @@ func (f *Files) Delete(ctx context.Context, path string) error {
 	return f.c.exec(ctx, "delete", http.MethodDelete, f.endpoint("delete"), f.token, f.query(url.Values{"path": {path}}), nil)
 }
 
+// DeleteFile removes one entry that is not a directory. An agent that knows
+// type=file answers a directory with 409 (ErrExists) in the same call that
+// would remove it; an older one ignores type and behaves like Delete.
+func (f *Files) DeleteFile(ctx context.Context, path string) error {
+	return f.c.exec(ctx, "delete", http.MethodDelete, f.endpoint("delete"), f.token, f.query(url.Values{"path": {path}, "type": {"file"}}), nil)
+}
+
+// DeleteDir removes one empty directory. An agent that knows type=dir
+// answers anything else with 409 (ErrExists); an older one behaves like Delete.
+func (f *Files) DeleteDir(ctx context.Context, path string) error {
+	return f.c.exec(ctx, "delete", http.MethodDelete, f.endpoint("delete"), f.token, f.query(url.Values{"path": {path}, "type": {"dir"}}), nil)
+}
+
 // call describes one HTTP request.
 type call struct {
 	op          string
