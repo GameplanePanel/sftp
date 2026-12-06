@@ -60,6 +60,7 @@ type node struct {
 // stats is a copy of the fake's call counters, taken under its lock.
 type stats struct {
 	serversCalls  int
+	statCalls     int
 	downloads     int
 	ranges        []string
 	streamQueries []url.Values
@@ -272,6 +273,7 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	case "list":
 		f.list(w, m, p)
 	case "stat":
+		f.st.statCalls++
 		n, ok := m[p]
 		if !ok {
 			http.Error(w, "not found", http.StatusNotFound)
