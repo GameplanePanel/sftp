@@ -41,8 +41,15 @@ func (f *FS) rememberListing(loc location, infos []fileInfo) {
 	now := time.Now()
 	f.statMu.Lock()
 	defer f.statMu.Unlock()
+	// A new listing replaces the folder's earlier entries, so a file that has
+	// gone since is no longer answered from the cache, and the folder's own
+	// entries do not count twice against the cap.
+	dir := cacheKey(loc, loc.rest)
+	if loc.rest != "/" {
+		dir += "/"
+	}
 	for k, c := range f.stats {
-		if now.Sub(c.at) >= removeCacheTTL {
+		if now.Sub(c.at) >= removeCacheTTL || (strings.HasPrefix(k, dir) && !strings.Contains(k[len(dir):], "/")) {
 			delete(f.stats, k)
 		}
 	}
