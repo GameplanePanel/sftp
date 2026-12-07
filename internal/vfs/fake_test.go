@@ -411,6 +411,11 @@ func (f *fakeAPI) delete(w http.ResponseWriter, m map[string]*node, p string, q 
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	// Like the agent, type=file refuses a directory and type=dir anything else.
+	if (q.Get("type") == "file" && n.dir) || (q.Get("type") == "dir" && !n.dir) {
+		http.Error(w, "wrong type", http.StatusConflict)
+		return
+	}
 	delete(m, p)
 	f.st.deletes = append(f.st.deletes, q)
 	w.WriteHeader(http.StatusNoContent)

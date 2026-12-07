@@ -74,3 +74,61 @@ func TestOwnChangesDropListedEntries(t *testing.T) {
 		t.Fatalf("stat renamed source err = %v, want no such file", err)
 	}
 }
+
+// A folder put in place of a listed file is not removed: remove asks the API
+// to delete a file only, and the API refuses the folder. rmdir likewise asks
+// for a folder only.
+func TestRemoveRefusesSwappedType(t *testing.T) {
+	fx := newFixture(t, nil, Options{}, testServers)
+	fx.api.seedFile(testNS, "survival", "/d/was-file", []byte("f"))
+	fx.api.seedDir(testNS, "survival", "/d/was-dir")
+
+	if _, err := fx.fs.Filelist(opReq("List", "/survival/d")); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	fx.api.mu.Lock()
+	m := fx.api.tree(testNS, "survival")
+	m["/d/was-file"] = &node{dir: true, mod: fixedTime}
+	fx.api.mu.Unlock()
+
+	if err := fx.fs.Filecmd(opReq("Remove", "/survival/d/was-file")); !errors.Is(err, sftp.ErrSSHFxFailure) {
+		t.Fatalf("remove swapped folder err = %v, want failure", err)
+	}
+	if !fx.api.has(testNS, "survival", "/d/was-file") {
+		t.Fatal("folder that replaced a listed file was removed")
+	}
+	got := fx.api.snapshot().deletes
+	if len(got) != 0 {
+		t.Fatalf("deletes = %v, want none committed", got)
+	}
+
+	// rmdir stats first, so swap after a successful stat is simulated by
+	// replacing the folder with a file between list and rmdir: the stat sees
+	// the file and refuses before any delete.
+	fx.api.mu.Lock()
+	m["/d/was-dir"] = &node{data: []byte("x"), mod: fixedTime}
+	fx.api.mu.Unlock()
+	if err := fx.fs.Filecmd(opReq("Rmdir", "/survival/d/was-dir")); !errors.Is(err, sftp.ErrSSHFxFailure) {
+		t.Fatalf("rmdir on file err = %v, want failure", err)
+	}
+	if !fx.api.has(testNS, "survival", "/d/was-dir") {
+		t.Fatal("file was removed by rmdir")
+	}
+}
+
+// remove and rmdir name the type they expect on the delete call.
+func TestDeleteSendsType(t *testing.T) {
+	fx := newFixture(t, nil, Options{}, testServers)
+	fx.api.seedFile(testNS, "survival", "/f", []byte("f"))
+	fx.api.seedDir(testNS, "survival", "/d")
+	if err := fx.fs.Filecmd(opReq("Remove", "/survival/f")); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if err := fx.fs.Filecmd(opReq("Rmdir", "/survival/d")); err != nil {
+		t.Fatalf("rmdir: %v", err)
+	}
+	got := fx.api.snapshot().deletes
+	if len(got) != 2 || got[0].Get("type") != "file" || got[1].Get("type") != "dir" {
+		t.Fatalf("delete queries = %v, want type=file then type=dir", got)
+	}
+}

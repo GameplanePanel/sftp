@@ -160,7 +160,15 @@ func (f *FS) rmdir(ctx context.Context, p string) error {
 		return failure("not a directory")
 	}
 	defer f.forget(loc)
-	return f.fail("rmdir", files.Delete(ctx, loc.rest))
+	err = files.DeleteDir(ctx, loc.rest)
+	switch {
+	case errors.Is(err, apiclient.ErrExists):
+		// Replaced by a file since the stat above.
+		return failure("not a directory")
+	case err != nil:
+		return f.fail("rmdir", err)
+	}
+	return nil
 }
 
 // remove deletes a file. A directory is refused; use Rmdir for those. A path
@@ -187,5 +195,13 @@ func (f *FS) remove(ctx context.Context, p string) error {
 		return failure("is a directory")
 	}
 	defer f.forget(loc)
-	return f.fail("remove", files.Delete(ctx, loc.rest))
+	err = files.DeleteFile(ctx, loc.rest)
+	switch {
+	case errors.Is(err, apiclient.ErrExists):
+		// Replaced by a folder since the listing or stat above.
+		return failure("is a directory")
+	case err != nil:
+		return f.fail("remove", err)
+	}
+	return nil
 }
