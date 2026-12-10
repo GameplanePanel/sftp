@@ -51,7 +51,10 @@ func (f *FS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	}
 	// An existing file opened without O_TRUNC is left untouched when nothing is written.
 	create := (!exists && flags.Creat) || flags.Trunc
-	return newWriter(ctx, f, files, loc.rest, release, create, !exists || flags.Trunc), nil
+	f.forget(loc)
+	w := newWriter(ctx, f, files, loc.rest, release, create, !exists || flags.Trunc)
+	w.loc = loc
+	return w, nil
 }
 
 // Limits on how far out of order a client's writes may arrive. pkg/sftp
@@ -81,8 +84,9 @@ type writer struct {
 	fs        *FS
 	files     *apiclient.Files
 	path      string
-	create    bool // a new file opened with Creat, or any Trunc: a write-less close still creates an empty file (an existing file opened without Trunc is left unchanged)
-	baseKnown bool // the stream must start at offset 0 (new or truncated file)
+	loc       location // the file, for dropping its cached listing entry at Close
+	create    bool     // a new file opened with Creat, or any Trunc: a write-less close still creates an empty file (an existing file opened without Trunc is left unchanged)
+	baseKnown bool     // the stream must start at offset 0 (new or truncated file)
 	release   func()
 	pr        *io.PipeReader
 	pw        *io.PipeWriter
@@ -282,6 +286,7 @@ func (w *writer) Close() error {
 	}
 	w.closed = true
 	defer w.release()
+	defer w.fs.forget(w.loc)
 	flushErr := w.flushPending()
 	w.pending = nil
 	switch {

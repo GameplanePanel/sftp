@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: GameplanePanel/Gameplane/.github/workflows/go-component.yaml@3711506c3e349dadc18606397daad9d375be4bc1 # master
+    uses: GameplanePanel/Gameplane/.github/workflows/go-component.yaml@9639ca956c5349f69bd32762d82f8f633aed49cc # master
     with:
       # This repo is the sftp/ submodule in Gameplane; the Dockerfile copies sftp/...
       path: sftp

@@ -17,6 +17,7 @@ func TestPinnedTargetAndTreeFileHandles(t *testing.T) {
 	for _, targeted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("target-%t", targeted), func(t *testing.T) {
 			var stale atomic.Bool
+			var removed atomic.Bool
 			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/sftp/v1/servers" {
 					_, _ = io.WriteString(w, `{"items":[{"namespace":"gameplane-games","server":"one","uid":"old","write":false}]}`)
@@ -32,9 +33,11 @@ func TestPinnedTargetAndTreeFileHandles(t *testing.T) {
 					return
 				}
 				switch r.URL.Path {
+				case "/servers/one/files/list":
+					_, _ = io.WriteString(w, `[{"name":"file","dir":false}]`)
 				case "/servers/one/files/stat":
 					switch r.URL.Query().Get("intent") {
-					case "read":
+					case "read", "delete":
 						_, _ = io.WriteString(w, `{"size":8,"dir":false}`)
 					case "mkdir":
 						http.NotFound(w, r)
@@ -44,6 +47,12 @@ func TestPinnedTargetAndTreeFileHandles(t *testing.T) {
 				case "/servers/one/files/download":
 					_, _ = io.WriteString(w, "contents")
 				case "/servers/one/files/mkdir":
+					w.WriteHeader(http.StatusNoContent)
+				case "/servers/one/files/delete":
+					if r.Method != http.MethodDelete || r.URL.Query().Get("type") != "file" {
+						t.Error("expected a file-only delete")
+					}
+					removed.Store(true)
 					w.WriteHeader(http.StatusNoContent)
 				default:
 					t.Errorf("unexpected %s", r.URL)
@@ -64,8 +73,14 @@ func TestPinnedTargetAndTreeFileHandles(t *testing.T) {
 			if err := f.Filecmd(opReq("Mkdir", prefix+"/new")); err != nil {
 				t.Fatal("upload hint denied mkdir", err)
 			}
-			if _, err := f.Filelist(opReq("Stat", prefix+"/file")); err == nil {
+			if _, err := f.Filelist(opReq("List", prefix+"/listed")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.Filelist(opReq("Stat", prefix+"/listed/file")); err == nil {
 				t.Fatal("stat allowed")
+			}
+			if err := f.Filecmd(opReq("Remove", prefix+"/listed/file")); err != nil || !removed.Load() {
+				t.Fatalf("remove after listing: %v, deleted: %t", err, removed.Load())
 			}
 			file, err := f.Fileread(openReq(prefix+"/file", fxfRead))
 			if err != nil {

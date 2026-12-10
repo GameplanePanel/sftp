@@ -121,6 +121,8 @@ func (f *FS) rename(ctx context.Context, from, to string, overwrite bool) error 
 	if !src.sameServer(dst) {
 		return sftp.ErrSSHFxOpUnsupported
 	}
+	defer f.forget(src)
+	defer f.forget(dst)
 	return f.fail("rename", f.filesFor(src).Rename(ctx, src.rest, dst.rest, overwrite))
 }
 
@@ -138,6 +140,7 @@ func (f *FS) mkdir(ctx context.Context, p string) error {
 	case !errors.Is(err, apiclient.ErrNotFound):
 		return f.fail("mkdir", err)
 	}
+	defer f.forget(loc)
 	return f.fail("mkdir", files.Mkdir(ctx, loc.rest))
 }
 
@@ -156,22 +159,47 @@ func (f *FS) rmdir(ctx context.Context, p string) error {
 	if !e.Dir {
 		return failure("not a directory")
 	}
-	return f.fail("rmdir", files.Delete(ctx, loc.rest))
+	defer f.forget(loc)
+	err = files.DeleteDir(ctx, loc.rest)
+	switch {
+	case errors.Is(err, apiclient.ErrExists):
+		// Replaced by a file since the stat above.
+		return failure("not a directory")
+	case err != nil:
+		return f.fail("rmdir", err)
+	}
+	return nil
 }
 
-// remove deletes a file. A directory is refused; use Rmdir for those.
+// remove deletes a file. Legacy servers can use a recent listing for its type.
+// UID-aware servers check the path with delete permission before removal.
 func (f *FS) remove(ctx context.Context, p string) error {
 	loc, err := f.resolveWrite(ctx, p)
 	if err != nil {
 		return err
 	}
 	files := f.filesFor(loc)
-	e, err := files.Probe(ctx, loc.rest, "delete")
-	if err != nil {
-		return f.fail("remove", err)
+	isDir := false
+	if info, ok := f.cachedInfo(loc, removeCacheTTL); ok {
+		isDir = info.IsDir()
+	} else {
+		e, err := files.Probe(ctx, loc.rest, "delete")
+		if err != nil {
+			return f.fail("remove", err)
+		}
+		isDir = e.Dir
 	}
-	if e.Dir {
+	if isDir {
 		return failure("is a directory")
 	}
-	return f.fail("remove", files.Delete(ctx, loc.rest))
+	defer f.forget(loc)
+	err = files.DeleteFile(ctx, loc.rest)
+	switch {
+	case errors.Is(err, apiclient.ErrExists):
+		// Replaced by a folder since the listing or stat above.
+		return failure("is a directory")
+	case err != nil:
+		return f.fail("remove", err)
+	}
+	return nil
 }

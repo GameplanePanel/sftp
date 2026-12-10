@@ -60,6 +60,7 @@ type node struct {
 // stats is a copy of the fake's call counters, taken under its lock.
 type stats struct {
 	serversCalls  int
+	statCalls     int
 	downloads     int
 	ranges        []string
 	streamQueries []url.Values
@@ -272,6 +273,7 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	case "list":
 		f.list(w, m, p)
 	case "stat":
+		f.st.statCalls++
 		n, ok := m[p]
 		if !ok {
 			http.Error(w, "not found", http.StatusNotFound)
@@ -407,6 +409,11 @@ func (f *fakeAPI) delete(w http.ResponseWriter, m map[string]*node, p string, q 
 	}
 	if n.dir && hasChildren(m, p) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	// Like the agent, type=file refuses a directory and type=dir anything else.
+	if (q.Get("type") == "file" && n.dir) || (q.Get("type") == "dir" && !n.dir) {
+		http.Error(w, "wrong type", http.StatusConflict)
 		return
 	}
 	delete(m, p)
