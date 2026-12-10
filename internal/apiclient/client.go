@@ -256,6 +256,7 @@ type LoginRequest struct {
 
 // Target names the server a session is bound to.
 type Target struct {
+	UID       string `json:"uid,omitempty"`
 	Namespace string `json:"namespace"`
 	Server    string `json:"server"`
 }
@@ -338,6 +339,7 @@ func (c *Client) EndSession(ctx context.Context, token string) error {
 
 // ServerRef is one server a session may reach.
 type ServerRef struct {
+	UID       string `json:"uid,omitempty"`
 	Namespace string `json:"namespace"`
 	Server    string `json:"server"`
 	// Write is the API's write decision for this server. Nil (an API that
@@ -442,6 +444,7 @@ func (e Entry) FileMode() os.FileMode {
 // Files performs file operations for one session on one server. The zero
 // namespace means the API's default namespace.
 type Files struct {
+	uid       string
 	c         *Client
 	token     string
 	namespace string
@@ -453,6 +456,9 @@ func (c *Client) Files(token, namespace, server string) *Files {
 	return &Files{c: c, token: token, namespace: namespace, server: server}
 }
 
+// ForUID pins every call, including resumed downloads, to one inventory identity.
+func (f Files) ForUID(uid string) *Files { f.uid = uid; return &f }
+
 func (f *Files) endpoint(op string) string {
 	return "/servers/" + url.PathEscape(f.server) + "/files/" + op
 }
@@ -461,6 +467,9 @@ func (f *Files) endpoint(op string) string {
 func (f *Files) query(q url.Values) url.Values {
 	if q == nil {
 		q = url.Values{}
+	}
+	if f.uid != "" {
+		q.Set("expectedUID", f.uid)
 	}
 	if f.namespace != "" {
 		q.Set("namespace", f.namespace)
@@ -480,8 +489,17 @@ func (f *Files) List(ctx context.Context, path string) ([]Entry, error) {
 
 // Stat returns one entry. A missing path maps to ErrNotFound.
 func (f *Files) Stat(ctx context.Context, path string) (Entry, error) {
+	return f.Probe(ctx, path, "")
+}
+
+// Probe asks for only the type and size needed by a file operation. An older
+// API has no inventory UID and still uses its original stat contract.
+func (f *Files) Probe(ctx context.Context, path, intent string) (Entry, error) {
 	var out Entry
 	q := f.query(url.Values{"path": {path}})
+	if f.uid != "" && intent != "" {
+		q.Set("intent", intent)
+	}
 	if err := f.c.callJSON(ctx, "stat", http.MethodGet, f.endpoint("stat"), f.token, q, nil, &out, maxListBody); err != nil {
 		return Entry{}, err
 	}

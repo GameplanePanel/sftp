@@ -38,6 +38,10 @@ func cacheKey(loc location, p string) string {
 // rememberListing records the entries of a listed folder, so the stats that
 // usually follow a listing need no API call.
 func (f *FS) rememberListing(loc location, infos []fileInfo) {
+	// UID-aware APIs authorize list, stat and delete independently on each path.
+	if loc.uid != "" {
+		return
+	}
 	now := time.Now()
 	f.statMu.Lock()
 	defer f.statMu.Unlock()
@@ -66,6 +70,9 @@ func (f *FS) rememberListing(loc location, infos []fileInfo) {
 
 // cachedInfo returns the listed entry for loc when it is younger than maxAge.
 func (f *FS) cachedInfo(loc location, maxAge time.Duration) (fileInfo, bool) {
+	if loc.uid != "" {
+		return fileInfo{}, false
+	}
 	f.statMu.Lock()
 	defer f.statMu.Unlock()
 	c, ok := f.stats[cacheKey(loc, loc.rest)]

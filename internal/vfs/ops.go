@@ -133,7 +133,7 @@ func (f *FS) mkdir(ctx context.Context, p string) error {
 		return err
 	}
 	files := f.filesFor(loc)
-	_, err = files.Stat(ctx, loc.rest)
+	_, err = files.Probe(ctx, loc.rest, "mkdir")
 	switch {
 	case err == nil:
 		return failure("file exists")
@@ -152,7 +152,7 @@ func (f *FS) rmdir(ctx context.Context, p string) error {
 		return err
 	}
 	files := f.filesFor(loc)
-	e, err := files.Stat(ctx, loc.rest)
+	e, err := files.Probe(ctx, loc.rest, "delete")
 	if err != nil {
 		return f.fail("rmdir", err)
 	}
@@ -171,10 +171,8 @@ func (f *FS) rmdir(ctx context.Context, p string) error {
 	return nil
 }
 
-// remove deletes a file. A directory is refused; use Rmdir for those. A path
-// this connection listed recently is checked against that listing instead of
-// a stat call, so removing many files (a globbed "rm *") costs one API call
-// per file.
+// remove deletes a file. Legacy servers can use a recent listing for its type.
+// UID-aware servers check the path with delete permission before removal.
 func (f *FS) remove(ctx context.Context, p string) error {
 	loc, err := f.resolveWrite(ctx, p)
 	if err != nil {
@@ -185,7 +183,7 @@ func (f *FS) remove(ctx context.Context, p string) error {
 	if info, ok := f.cachedInfo(loc, removeCacheTTL); ok {
 		isDir = info.IsDir()
 	} else {
-		e, err := files.Stat(ctx, loc.rest)
+		e, err := files.Probe(ctx, loc.rest, "delete")
 		if err != nil {
 			return f.fail("remove", err)
 		}

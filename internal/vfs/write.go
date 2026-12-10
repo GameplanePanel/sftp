@@ -30,7 +30,7 @@ func (f *FS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	}
 	files := f.filesFor(loc)
 	exists := true
-	e, err := files.Stat(ctx, loc.rest)
+	e, err := files.Probe(ctx, loc.rest, "write")
 	switch {
 	case errors.Is(err, apiclient.ErrNotFound):
 		exists = false
