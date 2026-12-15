@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,7 +31,7 @@ func (f *FS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	}
 	files := f.filesFor(loc)
 	exists := true
-	e, err := files.Stat(ctx, loc.rest)
+	e, err := files.Probe(ctx, loc.rest, "write")
 	switch {
 	case errors.Is(err, apiclient.ErrNotFound):
 		exists = false
@@ -51,7 +52,7 @@ func (f *FS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	}
 	// An existing file opened without O_TRUNC is left untouched when nothing is written.
 	create := (!exists && flags.Creat) || flags.Trunc
-	f.forget(loc)
+	f.forgetFile(loc)
 	w := newWriter(ctx, f, files, loc.rest, release, create, !exists || flags.Trunc)
 	w.loc = loc
 	return w, nil
@@ -133,10 +134,15 @@ func (w *writer) WriteAt(p []byte, off int64) (int, error) {
 		return 0, failure("transfer aborted")
 	}
 	if off < 0 {
+		w.abort(errTransferAborted)
 		return 0, failure("negative offset")
 	}
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if off > math.MaxInt64-int64(len(p)) {
+		w.abort(errTransferAborted)
+		return 0, sftp.ErrSSHFxOpUnsupported
 	}
 	if !w.streaming && w.baseKnown && off == 0 {
 		w.begin(0)
@@ -196,9 +202,9 @@ func (w *writer) hold(p []byte, off int64) error {
 	if !w.streaming && !w.baseKnown {
 		limit = off // a resume may start anywhere
 	}
-	if off+int64(len(p)) > limit+maxReorderBytes ||
+	if off-limit > maxReorderBytes-int64(len(p)) ||
 		len(w.pending) >= maxReorderChunks ||
-		w.pendingBytes+len(p) > maxReorderBytes {
+		len(p) > maxReorderBytes-w.pendingBytes {
 		w.abort(errTransferAborted)
 		return sftp.ErrSSHFxOpUnsupported
 	}
@@ -286,7 +292,7 @@ func (w *writer) Close() error {
 	}
 	w.closed = true
 	defer w.release()
-	defer w.fs.forget(w.loc)
+	defer w.fs.forgetFile(w.loc)
 	flushErr := w.flushPending()
 	w.pending = nil
 	switch {

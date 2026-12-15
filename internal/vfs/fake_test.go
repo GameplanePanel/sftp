@@ -61,6 +61,7 @@ type node struct {
 type stats struct {
 	serversCalls  int
 	statCalls     int
+	listedChecks  int
 	downloads     int
 	ranges        []string
 	streamQueries []url.Values
@@ -273,6 +274,11 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	case "list":
 		f.list(w, m, p)
 	case "stat":
+		if q.Get("listed") == "1" && q.Get("expectedUID") != "" && !q.Has("intent") {
+			f.st.listedChecks++
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		f.st.statCalls++
 		n, ok := m[p]
 		if !ok {
