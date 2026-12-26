@@ -24,7 +24,6 @@ import (
 	"github.com/GameplanePanel/gameplane/sftp/internal/vfs"
 	"github.com/pkg/sftp"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // Version is set at build time with -ldflags "-X main.Version=...".
@@ -37,9 +36,9 @@ var errUsage = errors.New("usage: sftp serve [flags] | sftp version")
 // overrides its variable, and the variable overrides the default.
 const (
 	defaultListen = ":2222"
-	// The metrics listener is loopback-only by default: it has no
-	// authentication, so exposing it is an explicit choice (the chart binds
-	// it to the pod address only when a scrape is configured).
+	// The metrics listener is loopback-only by default: any other address
+	// needs a certificate (the chart binds it to the pod address only when a
+	// scrape is configured).
 	defaultMetricsAddr         = "127.0.0.1:9102"
 	defaultIdleTimeout         = 15 * time.Minute
 	defaultMaxSessionsPerUser  = 4
@@ -59,6 +58,7 @@ const (
 	envMaxPreAuth          = "GAMEPLANE_SFTP_MAX_PREAUTH_CONNECTIONS"
 	envMaxPreAuthPerIP     = "GAMEPLANE_SFTP_MAX_PREAUTH_PER_IP"
 	envMetricsAddr         = "GAMEPLANE_SFTP_METRICS_ADDR"
+	envMetricsPKIDir       = "GAMEPLANE_SFTP_METRICS_PKI_DIR"
 	envDefaultNamespace    = "GAMEPLANE_SFTP_DEFAULT_NAMESPACE"
 
 	metricsShutdownTimeout = 5 * time.Second
@@ -118,6 +118,9 @@ type serveConfig struct {
 	// MaxPreAuthPerIP caps those connections per source IP.
 	MaxPreAuthPerIP int
 	MetricsAddr     string
+	// MetricsPKIDir holds the certificate of the metrics port. Without it
+	// /metrics is served on a loopback address only.
+	MetricsPKIDir string
 	// DefaultNamespace is the namespace shown as /<server> at the top of a
 	// tree login. It must match the API's default games namespace.
 	DefaultNamespace string
@@ -164,6 +167,7 @@ func parseServeConfig(args []string, getenv func(string) string, errOut io.Write
 	fs.IntVar(&c.MaxPreAuth, "max-preauth-connections", maxPreAuth, "concurrent connections allowed before authentication finishes; more are closed at once")
 	fs.IntVar(&c.MaxPreAuthPerIP, "max-preauth-per-ip", maxPreAuthIP, "concurrent connections allowed per source IP before authentication finishes; more are closed at once")
 	fs.StringVar(&c.MetricsAddr, "metrics-addr", envString(getenv, envMetricsAddr, defaultMetricsAddr), "address for /metrics; empty disables it")
+	fs.StringVar(&c.MetricsPKIDir, "metrics-pki-dir", getenv(envMetricsPKIDir), "folder with the endpoint's own certificate (tls.crt, tls.key, ca.crt): /metrics is then mTLS, for the monitoring certificate of the same install; required when --metrics-addr is not a loopback address")
 	fs.StringVar(&c.DefaultNamespace, "default-namespace", envString(getenv, envDefaultNamespace, vfs.DefaultNamespace), "namespace whose servers appear as /<server>; must match the API's default games namespace")
 	if err := fs.Parse(args); err != nil {
 		return serveConfig{}, fmt.Errorf("serve: %w", err)
@@ -281,6 +285,10 @@ func runServe(args []string, getenv func(string) string, errOut io.Writer) error
 	if err != nil {
 		return err
 	}
+	metricsSrv, err := newMetricsServer(cfg.MetricsAddr, cfg.MetricsPKIDir, reg)
+	if err != nil {
+		return err
+	}
 	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.Listen, err)
@@ -289,20 +297,9 @@ func runServe(args []string, getenv func(string) string, errOut io.Writer) error
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var metricsSrv *http.Server
-	if cfg.MetricsAddr != "" {
-		mux := http.NewServeMux()
-		mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-		metricsSrv = &http.Server{
-			Addr:              cfg.MetricsAddr,
-			Handler:           mux,
-			ReadHeaderTimeout: metricsReadHeaderLimit,
-			ReadTimeout:       metricsIOLimit,
-			WriteTimeout:      metricsIOLimit,
-			IdleTimeout:       metricsIOLimit,
-		}
+	if metricsSrv != nil {
 		go func() {
-			if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := serveMetrics(metricsSrv); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				logger.Error("metrics server failed", "err", err)
 			}
 		}()

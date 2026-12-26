@@ -47,7 +47,8 @@ Optional SFTP endpoint, one per cluster, that gives users SFTP access to the fil
 | `--max-preauth-per-ip` | `GAMEPLANE_SFTP_MAX_PREAUTH_PER_IP` | `8` | the same, per source IP, so one address cannot take every pre-auth slot |
 | `--max-transfers-per-user` | `GAMEPLANE_SFTP_MAX_TRANSFERS_PER_USER` | `8` | concurrent file transfers per user, across connections |
 | `--default-namespace` | `GAMEPLANE_SFTP_DEFAULT_NAMESPACE` | `gameplane-games` | namespace shown as `/<server>`; must equal the API's default games namespace |
-| `--metrics-addr` | `GAMEPLANE_SFTP_METRICS_ADDR` | `127.0.0.1:9102` | address for `/metrics` (unauthenticated, so loopback-only by default); empty disables it |
+| `--metrics-addr` | `GAMEPLANE_SFTP_METRICS_ADDR` | `127.0.0.1:9102` | address for `/metrics`; empty disables it. Any address that is not loopback needs `--metrics-pki-dir` |
+| `--metrics-pki-dir` | `GAMEPLANE_SFTP_METRICS_PKI_DIR` | none | folder with the endpoint's own certificate and the authority of the install. `/metrics` is then mTLS |
 
 Exit code 2 with a message on stderr for a usage or startup error.
 
@@ -101,7 +102,7 @@ On `--metrics-addr` at `GET /metrics` only (private registry; read, write and id
 - The service token authorises only login, session checks and session end; file operations use the user's own short-lived session token, which the API restricts to the SFTP routes.
 - Host keys must be stable across restarts (mounted from a Secret); they are read through `os.Root`, so a path cannot escape its directory.
 - The API URL must be `https`; there is no plain mode. With `--pki-dir` (the API of the same install) the connection is mTLS on TLS 1.3: the endpoint shows its own certificate, trusts the authority of the install alone, and checks that the certificate of the other side names the role `api`. Without it (a panel at its public address) the certificate is checked against the system roots plus `--ca-file`. The client never follows a redirect: a 3xx answer fails the call, so the password, key or token is never re-sent to another URL.
-- `/metrics` has no authentication and is loopback-only by default. The chart binds it to the pod address only when a ServiceMonitor scrapes it, behind a NetworkPolicy rule for the scrape namespace, and never adds it to the public SFTP Service.
+- `/metrics` is loopback-only by default. On any other address it is mTLS on TLS 1.3 and lets in the certificate of the role `monitoring` of the same install only; without a certificate folder the server refuses to start there. The chart opens it only when a ServiceMonitor scrapes it, behind a NetworkPolicy rule for the scrape namespace, and never adds it to the public SFTP Service.
 
 ## Testing & coverage
 
