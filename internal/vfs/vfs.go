@@ -87,8 +87,9 @@ type FS struct {
 	writers   map[string][]*writer
 
 	// statMu guards stats, the entries of recent listings (statcache.go).
-	statMu sync.Mutex
-	stats  map[string]cachedStat
+	statMu       sync.Mutex
+	stats        map[string]cachedStat
+	statRevision uint64
 }
 
 // New returns the file system for session. The session token is used for
@@ -154,6 +155,7 @@ const (
 
 // location is a resolved path.
 type location struct {
+	uid       string
 	kind      kind
 	namespace string
 	server    string
@@ -163,7 +165,7 @@ type location struct {
 }
 
 // virtual reports whether the location is a synthetic directory that the API
-// does not hold. Stat answers those without an API call.
+// does not hold. Resolve checks the visibility of named virtual nodes.
 func (l location) virtual() bool { return l.kind != kindRemote }
 
 // writable reports whether create, rename and remove may apply here. The
@@ -173,7 +175,7 @@ func (l location) writable() bool { return l.kind == kindRemote && l.rest != "/"
 // sameServer reports whether two locations live in the same server.
 func (l location) sameServer(o location) bool {
 	return l.kind == kindRemote && o.kind == kindRemote &&
-		l.namespace == o.namespace && l.server == o.server
+		l.namespace == o.namespace && l.server == o.server && l.uid == o.uid
 }
 
 // splitParts returns the components of a clean absolute path.
@@ -216,7 +218,7 @@ func hiddenPath(clean string) bool {
 	return false
 }
 
-// resolve maps a client path to a location. Dotted components and unknown
+// resolve maps a client path to a location. Reserved components and unknown
 // servers or namespaces give ErrSSHFxNoSuchFile. Other failures come back as
 // SFTP statuses too.
 func (f *FS) resolve(ctx context.Context, p string) (location, error) {
@@ -225,7 +227,7 @@ func (f *FS) resolve(ctx context.Context, p string) (location, error) {
 		return location{}, sftp.ErrSSHFxNoSuchFile
 	}
 	if f.target != nil {
-		return location{kind: kindRemote, namespace: f.target.Namespace, server: f.target.Server, rest: clean}, nil
+		return location{kind: kindRemote, namespace: f.target.Namespace, server: f.target.Server, uid: f.target.UID, rest: clean}, nil
 	}
 	parts := splitParts(clean)
 	if len(parts) == 0 {
@@ -253,20 +255,26 @@ func (f *FS) resolve(ctx context.Context, p string) (location, error) {
 
 // serverLocation resolves a server and the rest of the path below it.
 func (f *FS) serverLocation(ctx context.Context, ns, server string, rest []string) (location, error) {
-	ok, err := f.hasServer(ctx, ns, server)
+	// Server folders are virtual. A stat of the folder has no subsequent
+	// file request to check visibility, so resolve it from live inventory.
+	var since time.Time
+	if len(rest) == 0 {
+		since = time.Now()
+	}
+	ref, err := f.findServer(ctx, ns, server, since)
 	if err != nil {
 		return location{}, f.fail("servers", err)
 	}
-	if !ok {
+	if ref == nil {
 		return location{}, sftp.ErrSSHFxNoSuchFile
 	}
 	if len(rest) == 0 {
-		return location{kind: kindServer, namespace: ns, server: server, rest: "/"}, nil
+		return location{kind: kindServer, namespace: ns, server: server, uid: ref.UID, rest: "/"}, nil
 	}
-	return location{kind: kindRemote, namespace: ns, server: server, rest: "/" + strings.Join(rest, "/")}, nil
+	return location{kind: kindRemote, namespace: ns, server: server, uid: ref.UID, rest: "/" + strings.Join(rest, "/")}, nil
 }
 
-// resolveWrite is resolve for a path that will be changed. Dotted names are
+// resolveWrite is resolve for a path that will be changed. Reserved names are
 // refused as permission errors, and so are virtual nodes and server roots.
 func (f *FS) resolveWrite(ctx context.Context, p string) (location, error) {
 	if hiddenPath(path.Clean("/" + p)) {
@@ -278,6 +286,11 @@ func (f *FS) resolveWrite(ctx context.Context, p string) (location, error) {
 	}
 	if !loc.writable() {
 		return location{}, sftp.ErrSSHFxPermissionDenied
+	}
+	if loc.uid != "" {
+		// This API evaluates each operation and path. A server-level upload
+		// hint cannot decide mkdir, rename, delete, or an existing-file write.
+		return loc, nil
 	}
 	readOnly, err := f.serverReadOnly(ctx, loc.namespace, loc.server)
 	if err != nil {
@@ -294,7 +307,7 @@ func (f *FS) resolveWrite(ctx context.Context, p string) (location, error) {
 // serverReadOnly reports whether the inventory marks the server read-only for
 // this session. A server missing from the inventory is left to the API.
 func (f *FS) serverReadOnly(ctx context.Context, ns, server string) (bool, error) {
-	list, err := f.inventory(ctx, false)
+	list, err := f.inventory(ctx, time.Time{})
 	if err != nil {
 		return false, err
 	}
@@ -306,43 +319,44 @@ func (f *FS) serverReadOnly(ctx context.Context, ns, server string) (bool, error
 	return false, nil
 }
 
-// inventory returns the servers the session may reach. It is cached for
-// serverCacheTTL unless force is set.
-func (f *FS) inventory(ctx context.Context, force bool) ([]apiclient.ServerRef, error) {
+// File operations recheck the pinned UID at the API and may reuse a recent
+// inventory to locate it. Virtual entries need a discovery check started
+// during this request. Namespace resolution and listing share that one check.
+func (f *FS) inventory(ctx context.Context, since time.Time) ([]apiclient.ServerRef, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !force && f.loaded && time.Since(f.loadedAt) < serverCacheTTL {
+	if !f.loadedAt.Before(since) && f.loaded && time.Since(f.loadedAt) < serverCacheTTL {
 		return f.servers, nil
 	}
+	started := time.Now()
 	list, err := f.api.Servers(ctx, f.token)
 	if err != nil {
 		return nil, err
 	}
 	f.servers = list
 	f.loaded = true
-	f.loadedAt = time.Now()
+	f.loadedAt = started
 	return list, nil
 }
 
-// hasServer reports whether the session may reach ns/server. Tree logins
-// only; target logins never call this.
-func (f *FS) hasServer(ctx context.Context, ns, server string) (bool, error) {
-	list, err := f.inventory(ctx, false)
+// findServer resolves the tree's current inventory selection and UID.
+func (f *FS) findServer(ctx context.Context, ns, server string, since time.Time) (*apiclient.ServerRef, error) {
+	list, err := f.inventory(ctx, since)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	for _, s := range list {
 		if s.Namespace == ns && s.Server == server {
-			return true, nil
+			return &s, nil
 		}
 	}
-	return false, nil
+	return nil, nil
 }
 
 // hasNamespace reports whether any reachable server is in a namespace other
 // than the default one and named ns.
 func (f *FS) hasNamespace(ctx context.Context, ns string) (bool, error) {
-	list, err := f.inventory(ctx, false)
+	list, err := f.inventory(ctx, time.Now())
 	if err != nil {
 		return false, err
 	}
@@ -356,7 +370,7 @@ func (f *FS) hasNamespace(ctx context.Context, ns string) (bool, error) {
 
 // filesFor returns the API file handle for a remote location.
 func (f *FS) filesFor(loc location) *apiclient.Files {
-	return f.api.Files(f.token, loc.namespace, loc.server)
+	return f.api.Files(f.token, loc.namespace, loc.server).ForUID(loc.uid)
 }
 
 // virtualInfo describes a synthetic directory.
@@ -378,8 +392,17 @@ func (f *FS) statLocation(ctx context.Context, loc location, follow bool) (fileI
 	case kindServer:
 		return f.virtualInfo(loc.server), nil
 	default:
-		if info, ok := f.serveCached(loc); ok && (!follow || info.mode&fs.ModeSymlink == 0) {
-			return info, nil
+		if info, ok := f.cachedInfo(loc, statCacheTTL); ok && (!follow || info.mode&fs.ModeSymlink == 0) {
+			if loc.uid != "" {
+				if err := f.filesFor(loc).CheckListedStat(ctx, loc.rest); err != nil {
+					return fileInfo{}, f.fail("stat", err)
+				}
+			}
+			// Expiry, invalidation or a replacement symlink during authorization
+			// requires a live stat. Only record an owner we actually returned.
+			if checked, current := f.serveCached(loc, follow); current {
+				return checked, nil
+			}
 		}
 		f.servedFresh(loc)
 		stat := f.filesFor(loc).Stat
@@ -388,6 +411,13 @@ func (f *FS) statLocation(ctx context.Context, loc location, follow bool) (fileI
 		}
 		e, err := stat(ctx, loc.rest)
 		if w := f.writerFor(loc); w != nil && errors.Is(err, apiclient.ErrNotFound) {
+			// A hidden or replaced server also answers 404. Require a live,
+			// authorized edit before reporting any unpublished metadata.
+			if loc.uid != "" {
+				if _, checkErr := w.edit.Size(ctx); checkErr != nil {
+					return fileInfo{}, f.fail("edit stat", checkErr)
+				}
+			}
 			// A new file open for writing here exists for this connection
 			// before its commit, as a local file would.
 			return fileInfo{name: path.Base(loc.rest), mode: 0o644, size: w.Size(), modTime: time.Now()}, nil
@@ -408,11 +438,11 @@ func (f *FS) statLocation(ctx context.Context, loc location, follow bool) (fileI
 	}
 }
 
-// listLocation lists a directory location. Dotted names are filtered out.
-func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error) {
+// listLocation lists a directory location, excluding reserved names.
+func (f *FS) listLocation(ctx context.Context, loc location, since time.Time) ([]fileInfo, error) {
 	switch loc.kind {
 	case kindRoot:
-		list, err := f.inventory(ctx, true)
+		list, err := f.inventory(ctx, since)
 		if err != nil {
 			return nil, f.fail("list", err)
 		}
@@ -420,7 +450,7 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 		seenNS := false
 		for _, s := range list {
 			if s.Namespace == f.defNS {
-				out = append(out, f.virtualInfo(s.Server))
+				out = append(out, f.serverInfo(s))
 			} else {
 				seenNS = true
 			}
@@ -430,7 +460,7 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 		}
 		return sortInfos(out), nil
 	case kindNamespaces:
-		list, err := f.inventory(ctx, false)
+		list, err := f.inventory(ctx, since)
 		if err != nil {
 			return nil, f.fail("list", err)
 		}
@@ -444,18 +474,19 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 		}
 		return sortInfos(out), nil
 	case kindNamespace:
-		list, err := f.inventory(ctx, false)
+		list, err := f.inventory(ctx, since)
 		if err != nil {
 			return nil, f.fail("list", err)
 		}
 		var out []fileInfo
 		for _, s := range list {
 			if s.Namespace == loc.namespace {
-				out = append(out, f.virtualInfo(s.Server))
+				out = append(out, f.serverInfo(s))
 			}
 		}
 		return sortInfos(out), nil
 	default:
+		start := f.startListing()
 		entries, err := f.filesFor(loc).List(ctx, loc.rest)
 		if err != nil {
 			return nil, f.fail("list", err)
@@ -468,9 +499,15 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 			}
 			out = append(out, info)
 		}
-		f.rememberListing(loc, out)
+		f.rememberListing(loc, out, start)
 		return sortInfos(out), nil
 	}
+}
+
+func (f *FS) serverInfo(s apiclient.ServerRef) fileInfo {
+	info := f.virtualInfo(s.Server)
+	info.serverUID = s.UID
+	return info
 }
 
 // sortInfos orders directories first, then by name, so listings are stable.
@@ -489,10 +526,11 @@ func sortInfos(in []fileInfo) []fileInfo {
 
 // fileInfo is an os.FileInfo for one entry.
 type fileInfo struct {
-	name    string
-	size    int64
-	mode    fs.FileMode
-	modTime time.Time
+	name      string
+	serverUID string // identity of a virtual server folder, never sent to the client
+	size      int64
+	mode      fs.FileMode
+	modTime   time.Time
 	// owner holds the numeric uid and gid when the API reported them.
 	owner *syscall.Stat_t
 }
@@ -540,7 +578,7 @@ func entryInfo(e apiclient.Entry) fileInfo {
 	return info
 }
 
-// listerAt serves a slice of infos to pkg/sftp in pieces.
+// listerAt serves a single Stat or Lstat result.
 type listerAt []os.FileInfo
 
 // ListAt implements sftp.ListerAt. It returns io.EOF with the last entries.
@@ -553,15 +591,6 @@ func (l listerAt) ListAt(ls []os.FileInfo, off int64) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
-}
-
-// infosToLister converts infos to a sftp.ListerAt.
-func infosToLister(in []fileInfo) listerAt {
-	out := make(listerAt, len(in))
-	for i, info := range in {
-		out[i] = info
-	}
-	return out
 }
 
 // count reports bytes moved in one direction when a hook is set.
