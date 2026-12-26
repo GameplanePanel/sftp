@@ -40,21 +40,22 @@ func writeToken(t *testing.T, dir string) string {
 	return p
 }
 
-func TestParseServeConfigAllowInsecureAPI(t *testing.T) {
+func TestParseServeConfigPKIDir(t *testing.T) {
 	c, err := parseServeConfig(nil, envFunc(fullServeEnv()), io.Discard)
-	if err != nil || c.AllowInsecureAPI {
-		t.Fatalf("default = %v, %v; want false", c.AllowInsecureAPI, err)
+	if err != nil || c.PKIDir != "" {
+		t.Fatalf("default = %q, %v; want none", c.PKIDir, err)
 	}
-	c, err = parseServeConfig(nil, envFunc(withEnv(fullServeEnv(), envAllowInsecureAPI, "true")), io.Discard)
-	if err != nil || !c.AllowInsecureAPI {
-		t.Fatalf("env = %v, %v; want true", c.AllowInsecureAPI, err)
+	c, err = parseServeConfig(nil, envFunc(withEnv(fullServeEnv(), envPKIDir, "/env")), io.Discard)
+	if err != nil || c.PKIDir != "/env" {
+		t.Fatalf("env = %q, %v; want /env", c.PKIDir, err)
 	}
-	c, err = parseServeConfig([]string{"--allow-insecure-api=false"}, envFunc(withEnv(fullServeEnv(), envAllowInsecureAPI, "true")), io.Discard)
-	if err != nil || c.AllowInsecureAPI {
-		t.Fatalf("flag = %v, %v; want false", c.AllowInsecureAPI, err)
+	c, err = parseServeConfig([]string{"--pki-dir=/flag"}, envFunc(withEnv(fullServeEnv(), envPKIDir, "/env")), io.Discard)
+	if err != nil || c.PKIDir != "/flag" {
+		t.Fatalf("flag = %q, %v; want /flag", c.PKIDir, err)
 	}
-	if _, err := parseServeConfig(nil, envFunc(withEnv(fullServeEnv(), envAllowInsecureAPI, "maybe")), io.Discard); err == nil {
-		t.Fatal("bad boolean accepted")
+	// The plain mode is gone, not ignored.
+	if _, err := parseServeConfig([]string{"--allow-insecure-api"}, envFunc(fullServeEnv()), io.Discard); err == nil {
+		t.Fatal("--allow-insecure-api is still accepted")
 	}
 }
 

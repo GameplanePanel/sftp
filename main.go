@@ -52,7 +52,7 @@ const (
 	envAPIURL              = "GAMEPLANE_SFTP_API_URL"
 	envSvcAuthFile         = "GAMEPLANE_SFTP_SERVICE_TOKEN_FILE"
 	envCAFile              = "GAMEPLANE_SFTP_CA_FILE"
-	envAllowInsecureAPI    = "GAMEPLANE_SFTP_ALLOW_INSECURE_API"
+	envPKIDir              = "GAMEPLANE_SFTP_PKI_DIR"
 	envIdleTimeout         = "GAMEPLANE_SFTP_IDLE_TIMEOUT"
 	envMaxSessionsPerUser  = "GAMEPLANE_SFTP_MAX_SESSIONS_PER_USER"
 	envMaxTransfersPerUser = "GAMEPLANE_SFTP_MAX_TRANSFERS_PER_USER"
@@ -105,8 +105,9 @@ type serveConfig struct {
 	APIURL           string
 	ServiceTokenFile string
 	CAFile           string
-	// AllowInsecureAPI accepts an http:// API URL. Off by default.
-	AllowInsecureAPI   bool
+	// PKIDir holds the endpoint's own certificate, for the API of the same
+	// install. Empty for a panel reached at its public address.
+	PKIDir             string
 	IdleTimeout        time.Duration
 	MaxSessionsPerUser int
 	// MaxTransfersPerUser is handed to the virtual file system's per-user
@@ -147,20 +148,16 @@ func parseServeConfig(args []string, getenv func(string) string, errOut io.Write
 	if err != nil {
 		return serveConfig{}, err
 	}
-	allowInsecure, err := envBool(getenv, envAllowInsecureAPI)
-	if err != nil {
-		return serveConfig{}, err
-	}
 
 	var c serveConfig
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.StringVar(&c.Listen, "listen", envString(getenv, envListen, defaultListen), "address to accept SSH connections on")
 	fs.StringVar(&c.HostKeyPath, "host-key", getenv(envHostKey), "host key file or directory (required)")
-	fs.StringVar(&c.APIURL, "api-url", getenv(envAPIURL), "Gameplane API base URL, for example https://gameplane-api.gameplane.svc:8080 (required)")
+	fs.StringVar(&c.APIURL, "api-url", getenv(envAPIURL), "Gameplane API base URL, for example https://gameplane-api.gameplane-system.svc:8443 (required)")
 	fs.StringVar(&c.ServiceTokenFile, "service-token-file", getenv(envSvcAuthFile), "file holding the service token (required)")
 	fs.StringVar(&c.CAFile, "ca-file", getenv(envCAFile), "optional PEM bundle of extra CA certificates for the API")
-	fs.BoolVar(&c.AllowInsecureAPI, "allow-insecure-api", allowInsecure, "accept an http:// API URL; credentials then cross the network unencrypted (only for a hop inside one cluster's pod network)")
+	fs.StringVar(&c.PKIDir, "pki-dir", getenv(envPKIDir), "folder with the endpoint's own certificate (tls.crt, tls.key, ca.crt), for the API of the same install; leave empty for a panel reached at its public address")
 	fs.DurationVar(&c.IdleTimeout, "idle-timeout", idle, "close a connection with no traffic for this long")
 	fs.IntVar(&c.MaxSessionsPerUser, "max-sessions-per-user", maxSessions, "concurrent SSH connections allowed per user")
 	fs.IntVar(&c.MaxTransfersPerUser, "max-transfers-per-user", maxTransfers, "concurrent file transfers allowed per user")
@@ -209,18 +206,6 @@ func envString(getenv func(string) string, key, def string) string {
 	return def
 }
 
-func envBool(getenv func(string) string, key string) (bool, error) {
-	v := getenv(key)
-	if v == "" {
-		return false, nil
-	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		return false, fmt.Errorf("%s: %w", key, err)
-	}
-	return b, nil
-}
-
 func envDuration(getenv func(string) string, key string, def time.Duration) (time.Duration, error) {
 	v := getenv(key)
 	if v == "" {
@@ -261,7 +246,7 @@ func runServe(args []string, getenv func(string) string, errOut io.Writer) error
 	if err != nil {
 		return err
 	}
-	api, err := apiclient.New(apiclient.Config{BaseURL: cfg.APIURL, ServiceToken: token, CAFile: cfg.CAFile, AllowInsecureHTTP: cfg.AllowInsecureAPI})
+	api, err := apiclient.New(apiclient.Config{BaseURL: cfg.APIURL, ServiceToken: token, CAFile: cfg.CAFile, PKIDir: cfg.PKIDir})
 	if err != nil {
 		return fmt.Errorf("api client: %w", err)
 	}

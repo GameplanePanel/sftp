@@ -37,8 +37,8 @@ Optional SFTP endpoint, one per cluster, that gives users SFTP access to the fil
 |---|---|---|---|
 | `--listen` | `GAMEPLANE_SFTP_LISTEN` | `:2222` | SSH listen address |
 | `--host-key` | `GAMEPLANE_SFTP_HOST_KEY` | required | host key file, or a directory of keys (a mounted Secret works; `.pub` and hidden names are skipped) |
-| `--api-url` | `GAMEPLANE_SFTP_API_URL` | required | Gameplane API base URL; must be `https` unless `--allow-insecure-api` is set |
-| `--allow-insecure-api` | `GAMEPLANE_SFTP_ALLOW_INSECURE_API` | `false` | accept an `http` API URL. Credentials then cross the network in clear text, so use it only for a hop inside one cluster's pod network (the chart's local mode) |
+| `--api-url` | `GAMEPLANE_SFTP_API_URL` | required | Gameplane API base URL; must be `https` |
+| `--pki-dir` | `GAMEPLANE_SFTP_PKI_DIR` | none | folder with the endpoint's own certificate and the authority of the install (`tls.crt`, `tls.key`, `ca.crt`), for the API of the same install (the chart's local mode). Read again for every new connection. Leave it empty for a panel reached at its public address; it does not go with `--ca-file` |
 | `--service-token-file` | `GAMEPLANE_SFTP_SERVICE_TOKEN_FILE` | required | file holding the service token (`gpsftps_...`) |
 | `--ca-file` | `GAMEPLANE_SFTP_CA_FILE` | none | extra PEM CA bundle for the API, added to the system roots |
 | `--idle-timeout` | `GAMEPLANE_SFTP_IDLE_TIMEOUT` | `15m` | close a connection with no traffic for this long |
@@ -100,7 +100,7 @@ On `--metrics-addr` at `GET /metrics` only (private registry; read, write and id
 - Authentication failures are generic (core rule 3); rate limiting of failed logins is done by the API per user and per source address, using the client address this server forwards.
 - The service token authorises only login, session checks and session end; file operations use the user's own short-lived session token, which the API restricts to the SFTP routes.
 - Host keys must be stable across restarts (mounted from a Secret); they are read through `os.Root`, so a path cannot escape its directory.
-- The API URL must be `https`, with the certificate checked against the system roots plus `--ca-file`; plain `http` needs `--allow-insecure-api`, which the chart sets only in local mode, where the hop is pod to pod inside the cluster behind the SFTP NetworkPolicy. The client never follows a redirect: a 3xx answer fails the call, so the password, key or token is never re-sent to another URL.
+- The API URL must be `https`; there is no plain mode. With `--pki-dir` (the API of the same install) the connection is mTLS on TLS 1.3: the endpoint shows its own certificate, trusts the authority of the install alone, and checks that the certificate of the other side names the role `api`. Without it (a panel at its public address) the certificate is checked against the system roots plus `--ca-file`. The client never follows a redirect: a 3xx answer fails the call, so the password, key or token is never re-sent to another URL.
 - `/metrics` has no authentication and is loopback-only by default. The chart binds it to the pod address only when a ServiceMonitor scrapes it, behind a NetworkPolicy rule for the scrape namespace, and never adds it to the public SFTP Service.
 
 ## Testing & coverage
