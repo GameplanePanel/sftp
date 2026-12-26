@@ -152,7 +152,7 @@ func (f *FS) setstatPath(ctx context.Context, p string, flags uint32, attrs []by
 		has = api.Mode != nil || api.Atime != nil || api.Mtime != nil
 	}
 	if a.hasOwner {
-		if err := f.chown(ctx, p, a.uid, a.gid, nofollow); err != nil {
+		if err := f.chown(ctx, loc, a.uid, a.gid, nofollow); err != nil {
 			return err
 		}
 	}
@@ -176,7 +176,7 @@ func (f *FS) resolveAttr(ctx context.Context, p string) (location, error) {
 	if err != nil {
 		return location{}, err
 	}
-	if loc.kind != kindRemote && loc.kind != kindServer {
+	if loc.uid != "" || loc.kind != kindRemote && loc.kind != kindServer {
 		return loc, nil
 	}
 	readOnly, err := f.serverReadOnly(ctx, loc.namespace, loc.server)
@@ -215,9 +215,12 @@ func (f *FS) statVFS(ctx context.Context, p string) (*sftp.StatVFS, error) {
 		return nil, f.fail("statvfs", err)
 	}
 	flag := uint64(statvfsNoSUID)
-	readOnly, err := f.serverReadOnly(ctx, loc.namespace, loc.server)
-	if err != nil {
-		return nil, f.fail("servers", err)
+	var readOnly bool
+	if loc.uid == "" {
+		readOnly, err = f.serverReadOnly(ctx, loc.namespace, loc.server)
+		if err != nil {
+			return nil, f.fail("servers", err)
+		}
 	}
 	if s.ReadOnly || readOnly {
 		flag |= statvfsReadOnly

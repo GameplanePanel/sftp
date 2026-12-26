@@ -14,15 +14,7 @@ func (f *FS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	ctx := r.Context()
 	switch r.Method {
 	case "List":
-		loc, err := f.resolve(ctx, r.Filepath)
-		if err != nil {
-			return nil, err
-		}
-		infos, err := f.listLocation(ctx, loc)
-		if err != nil {
-			return nil, err
-		}
-		return infosToLister(infos), nil
+		return f.openDirectory(ctx, r.Filepath)
 	case "Stat":
 		return f.stat(ctx, r.Filepath, true)
 	default:
@@ -59,9 +51,9 @@ func (f *FS) Filecmd(r *sftp.Request) error {
 	case "Mkdir":
 		return f.mkdir(ctx, r.Filepath)
 	case "Rmdir":
-		return f.rmdir(ctx, r.Filepath)
+		return f.remove(ctx, r.Filepath, true)
 	case "Remove":
-		return f.remove(ctx, r.Filepath)
+		return f.remove(ctx, r.Filepath, false)
 	case "Symlink":
 		// pkg/sftp: Filepath is the link's target as sent, Target the new link.
 		return f.symlink(ctx, r.Target, r.Filepath)
@@ -84,10 +76,9 @@ func (f *FS) PosixRename(r *sftp.Request) error {
 // group the agent may not set still works. Virtual folders and read-only
 // servers are refused. With nofollow (lsetstat) a symbolic link's own owner
 // is compared and changed, never its target's.
-func (f *FS) chown(ctx context.Context, p string, uid, gid uint32, nofollow bool) error {
-	loc, err := f.resolveWrite(ctx, p)
-	if err != nil {
-		return err
+func (f *FS) chown(ctx context.Context, loc location, uid, gid uint32, nofollow bool) error {
+	if !loc.writable() {
+		return sftp.ErrSSHFxPermissionDenied
 	}
 	files := f.filesFor(loc)
 	stat, change := files.StatFollow, files.Chown
@@ -150,7 +141,7 @@ func (f *FS) mkdir(ctx context.Context, p string) error {
 		return err
 	}
 	files := f.filesFor(loc)
-	_, err = files.Stat(ctx, loc.rest)
+	_, err = files.Probe(ctx, loc.rest, "mkdir")
 	switch {
 	case err == nil:
 		return failure("file exists")
@@ -161,64 +152,42 @@ func (f *FS) mkdir(ctx context.Context, p string) error {
 	return f.fail("mkdir", files.Mkdir(ctx, loc.rest))
 }
 
-// rmdir removes an empty directory. A non-empty directory fails, because the
-// API delete is never recursive.
-func (f *FS) rmdir(ctx context.Context, p string) error {
+// remove always sends a non-recursive typed delete. UID-aware agents
+// check access and type as part of deletion, so no preliminary stat is
+// needed, even for files that have scrolled out of the listing cache.
+func (f *FS) remove(ctx context.Context, p string, dir bool) error {
 	loc, err := f.resolveWrite(ctx, p)
 	if err != nil {
 		return err
 	}
 	files := f.filesFor(loc)
-	e, err := files.Stat(ctx, loc.rest)
-	if err != nil {
-		return f.fail("rmdir", err)
+	op, mismatch, unlink := "remove", "is a directory", files.DeleteFile
+	if dir {
+		op, mismatch, unlink = "rmdir", "not a directory", files.DeleteDir
 	}
-	if !e.Dir {
-		return failure("not a directory")
-	}
-	defer f.forget(loc)
-	err = files.DeleteDir(ctx, loc.rest)
-	switch {
-	case errors.Is(err, apiclient.ErrExists):
-		// Replaced by a file since the stat above.
-		return failure("not a directory")
-	case err != nil:
-		return f.fail("rmdir", err)
-	}
-	return nil
-}
-
-// remove deletes a file. A directory is refused; use Rmdir for those. A path
-// this connection listed recently is checked against that listing instead of
-// a stat call, so removing many files (a globbed "rm *") costs one API call
-// per file.
-func (f *FS) remove(ctx context.Context, p string) error {
-	loc, err := f.resolveWrite(ctx, p)
-	if err != nil {
-		return err
-	}
-	files := f.filesFor(loc)
-	isDir := false
-	if info, ok := f.cachedInfo(loc, removeCacheTTL); ok {
-		isDir = info.IsDir()
-	} else {
-		e, err := files.Stat(ctx, loc.rest)
-		if err != nil {
-			return f.fail("remove", err)
+	if loc.uid == "" {
+		// Older agents may ignore the requested type.
+		info, cached := f.cachedInfo(loc, removeCacheTTL)
+		isDir := info.IsDir()
+		if dir || !cached {
+			entry, err := files.Stat(ctx, loc.rest)
+			if err != nil {
+				return f.fail(op, err)
+			}
+			isDir = entry.Dir
 		}
-		isDir = e.Dir
+		if isDir != dir {
+			return failure(mismatch)
+		}
 	}
-	if isDir {
-		return failure("is a directory")
+	err = unlink(ctx, loc.rest)
+	if !dir && err == nil {
+		f.forgetFile(loc)
+	} else {
+		f.forget(loc)
 	}
-	defer f.forget(loc)
-	err = files.DeleteFile(ctx, loc.rest)
-	switch {
-	case errors.Is(err, apiclient.ErrExists):
-		// Replaced by a folder since the listing or stat above.
-		return failure("is a directory")
-	case err != nil:
-		return f.fail("remove", err)
+	if errors.Is(err, apiclient.ErrExists) {
+		return failure(mismatch)
 	}
-	return nil
+	return f.fail(op, err)
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -40,7 +42,7 @@ func (f *FS) openWriter(r *sftp.Request) (*writer, error) {
 	files := f.filesFor(loc)
 	exists := true
 	var size int64
-	e, err := files.StatFollow(ctx, loc.rest)
+	e, err := files.Probe(ctx, loc.rest, "write")
 	switch {
 	case errors.Is(err, apiclient.ErrNotFound):
 		exists = false
@@ -62,15 +64,20 @@ func (f *FS) openWriter(r *sftp.Request) (*writer, error) {
 		return nil, failure("too many concurrent transfers")
 	}
 	keep := exists && !flags.Trunc
-	edit, err := files.OpenEdit(ctx, loc.rest, keep, flags.Excl)
+	exclusive := flags.Excl || loc.uid != "" && !exists
+	edit, err := files.OpenEdit(ctx, loc.rest, keep, exclusive)
 	if err != nil {
 		release()
 		return nil, f.fail("open", err)
 	}
 	if !keep {
 		size = 0
+	} else if edit.OpenSize != nil {
+		// An intent probe deliberately omits the size. Append to the
+		// copy the agent opened, even if the file grew after the probe.
+		size = *edit.OpenSize
 	}
-	f.forget(loc)
+	f.forgetFile(loc)
 	w := &writer{
 		ctx:      ctx,
 		fs:       f,
@@ -155,9 +162,13 @@ func (w *writer) WriteAt(p []byte, off int64) (int, error) {
 		// right places.
 		off = w.size
 	}
+	if off > math.MaxInt64-int64(len(p)) {
+		w.abort(errTransferAborted)
+		return 0, sftp.ErrSSHFxOpUnsupported
+	}
 	w.wrote = true
-	w.size = max(w.size, off+int64(len(p)))
 	end := off + int64(len(p))
+	w.size = max(w.size, end)
 	switch {
 	case w.streaming && off == w.next && !w.overlapsPending(off, end):
 		if err := w.push(p); err != nil {
@@ -166,8 +177,8 @@ func (w *writer) WriteAt(p []byte, off int64) (int, error) {
 		if err := w.drain(); err != nil {
 			return len(p), err
 		}
-	case w.streaming && off > w.next && end <= w.next+maxReorderBytes &&
-		len(w.pending) < maxReorderChunks && w.pendingBytes+len(p) <= maxReorderBytes &&
+	case w.streaming && off > w.next && end-w.next <= maxReorderBytes &&
+		len(w.pending) < maxReorderChunks && len(p) <= maxReorderBytes-w.pendingBytes &&
 		!w.overlapsPending(off, end):
 		w.pending[off] = append([]byte(nil), p...)
 		w.order = append(w.order, off)
@@ -253,6 +264,11 @@ func (w *writer) drain() error {
 		if !ok {
 			return nil
 		}
+		// The pending bytes and their order must stay bounded together.
+		// A long stream may fill and drain this window many times.
+		if i := slices.Index(w.order, w.next); i >= 0 {
+			w.order = slices.Delete(w.order, i, i+1)
+		}
 		delete(w.pending, w.next)
 		w.pendingBytes -= len(chunk)
 		if err := w.push(chunk); err != nil {
@@ -324,6 +340,12 @@ func (w *writer) ReadAt(p []byte, off int64) (int, error) {
 	defer w.mu.Unlock()
 	if err := w.usable(); err != nil {
 		return 0, err
+	}
+	if off < 0 || off > math.MaxInt64-int64(len(p)) {
+		return 0, sftp.ErrSSHFxOpUnsupported
+	}
+	if len(p) == 0 {
+		return 0, nil
 	}
 	if err := w.endStream(); err != nil {
 		return 0, err
@@ -399,7 +421,7 @@ func (w *writer) Close() error {
 	}
 	w.closed = true
 	defer w.release()
-	defer w.fs.forget(w.loc)
+	defer w.fs.forgetFile(w.loc)
 	defer w.fs.untrackWriter(w)
 	var err error
 	if !w.aborted.Load() {
