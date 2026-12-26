@@ -1,6 +1,6 @@
 # sftp — Specification
 
-How this component works today. The feature design is spec 040 in Gameplane (`specs/040-sftp-access/`); this file follows the code as it lands.
+How this component works today. The feature design is spec 040 in Gameplane (`specs/done_040-sftp-access/`); this file follows the code as it lands.
 
 ## Purpose
 
@@ -25,6 +25,7 @@ Optional SFTP endpoint, one per cluster, that gives users SFTP access to the fil
 - `internal/apiclient`: HTTP client for the API: login, session check, session end, server list, and the file routes. Sentinel errors (`ErrNotFound`, `ErrPermission`, ...) map HTTP statuses.
 - `internal/sshserver`: SSH listener, authentication callbacks, session registry, revocation loop, idle timeout, host key loading, metrics.
 - `internal/vfs`: the per-connection virtual file system (`pkg/sftp` handlers), path translation, read and write streaming, transfer limiter.
+- `internal/sftpext`: the packet layer in front of `pkg/sftp` that adds and answers SFTP extensions.
 
 ## External interface / contracts
 
