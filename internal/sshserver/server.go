@@ -45,6 +45,7 @@ const (
 	extUser         = "user"
 	extNamespace    = "namespace"
 	extServer       = "server"
+	extServerUID    = "server-uid"
 	extExpiresAt    = "expiresAt"
 	extPublicKey    = "publicKey"
 )
@@ -903,6 +904,7 @@ func sessionExtensions(sess apiclient.Session) map[string]string {
 	if sess.Target != nil {
 		ext[extNamespace] = sess.Target.Namespace
 		ext[extServer] = sess.Target.Server
+		ext[extServerUID] = sess.Target.UID
 	}
 	return ext
 }
@@ -918,7 +920,7 @@ func sessionFromExtensions(ext map[string]string) (apiclient.Session, error) {
 	}
 	sess := apiclient.Session{Token: tok, ExpiresAt: expires, User: ext[extUser]}
 	if ns := ext[extNamespace]; ns != "" {
-		sess.Target = &apiclient.Target{Namespace: ns, Server: ext[extServer]}
+		sess.Target = &apiclient.Target{Namespace: ns, Server: ext[extServer], UID: ext[extServerUID]}
 	}
 	return sess, nil
 }

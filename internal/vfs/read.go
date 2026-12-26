@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
 	"github.com/pkg/sftp"
@@ -27,7 +30,7 @@ func (f *FS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		return nil, failure("too many concurrent transfers")
 	}
 	files := f.filesFor(loc)
-	e, err := files.StatFollow(ctx, loc.rest)
+	e, err := files.Probe(ctx, loc.rest, "read")
 	if err != nil {
 		release()
 		return nil, f.fail("read stat", err)
@@ -43,13 +46,14 @@ func (f *FS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		path:    loc.rest,
 		size:    e.Size,
 		release: release,
+		pinned:  loc.uid != "",
 	}, nil
 }
 
-// readerAt serves ReadAt over one streamed download. Contiguous reads reuse
-// the open body. A read at any other offset reopens the download there with
-// a Range request. The file is never buffered whole.
+// readerAt reuses the download for contiguous and nearby pipelined reads.
+// A seek outside the stream and its skipped bytes opens a new Range request.
 type readerAt struct {
+	pinned  bool
 	ctx     context.Context
 	fs      *FS
 	files   *apiclient.Files
@@ -58,6 +62,8 @@ type readerAt struct {
 	release func()
 
 	mu        sync.Mutex // guards the fields below and serialises reads
+	lastRead  time.Time  // last read completion, for idle detection
+	verified  time.Time  // start of the most recent authorized download or probe
 	cur       io.ReadCloser
 	pos       int64 // offset the next byte of cur comes from
 	closed    bool
@@ -71,14 +77,28 @@ type readerAt struct {
 // bytes, so the read that arrives late is served from memory instead of
 // reopening the download.
 const (
-	maxSkipBytes = 2 << 20 // largest forward gap bridged on the open stream
-	maxHeldBytes = 4 << 20 // cap on skipped bytes kept
+	maxSkipBytes  = 2 << 20 // largest forward gap bridged on the open stream
+	maxHeldBytes  = 4 << 20 // total size of retained backing buffers
+	maxHeldRanges = 128     // bound lookups when a client skips many small gaps
+
+	// Buffered bytes must never rely on an authorization older than
+	// five seconds. Tolerate short pauses between pipelined batches.
+	readRecheckInterval = 5 * time.Second
+	readIdleInterval    = 2 * time.Second
 )
 
 // heldRange is a run of file bytes read past and kept for a later ReadAt.
 type heldRange struct {
-	off  int64
-	data []byte
+	off    int64
+	data   []byte
+	buffer *heldBuffer
+}
+
+// Splitting a gap keeps its original allocation alive. Charge it exactly
+// once until the last fragment is consumed or evicted.
+type heldBuffer struct {
+	bytes int
+	refs  int
 }
 
 // ReadAt implements io.ReaderAt. A short result always comes with a non-nil
@@ -95,9 +115,45 @@ func (r *readerAt) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if r.takeHeld(p, off) {
+	if off > math.MaxInt64-int64(len(p)) || (r.size >= 0 && off >= r.size) {
+		return 0, io.EOF
+	}
+	if err := r.ctx.Err(); err != nil {
+		r.dropBuffers()
+		return 0, r.fs.fail("read", err)
+	}
+	i := r.heldIndex(off, len(p))
+	if r.pinned {
+		// Measure idle time after the download or probe finishes. The
+		// separate authorization deadline still includes time on the wire.
+		defer func() { r.lastRead = time.Now() }()
+		if err := r.checkRead(off, i >= 0); err != nil {
+			return 0, err
+		}
+	}
+	if i >= 0 {
+		r.takeHeld(i, p, off)
 		return len(p), nil
 	}
+	n, err := r.readStream(p, off)
+	if !r.pinned || n == 0 {
+		return n, err
+	}
+	// A partial packet can outlive its authorization while closing the
+	// first body or resuming the range. pkg/sftp sends a prefix with EOF.
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.dropBuffers()
+		clear(p[:n])
+		return 0, err
+	}
+	if check := r.confirmBytes(); check != nil {
+		clear(p[:n])
+		return 0, check
+	}
+	return n, err
+}
+
+func (r *readerAt) readStream(p []byte, off int64) (int, error) {
 	n := 0
 	retried := false
 	for n < len(p) {
@@ -137,6 +193,45 @@ func (r *readerAt) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
+func (r *readerAt) confirmBytes() error {
+	if err := r.ctx.Err(); err != nil {
+		r.dropBuffers()
+		return r.fs.fail("read", err)
+	}
+	if time.Since(r.verified) < readRecheckInterval {
+		return nil
+	}
+	return r.probeRead()
+}
+
+func (r *readerAt) checkRead(off int64, held bool) error {
+	now := time.Now()
+	idle := now.Sub(r.lastRead) >= readIdleInterval
+	// A fresh Range request authorizes itself. Only recheck separately
+	// when this read can use held data or the existing HTTP body.
+	if !held && (r.cur == nil || off < r.pos || off-r.pos > maxSkipBytes) {
+		return nil
+	}
+	if !idle && now.Sub(r.verified) < readRecheckInterval {
+		return nil
+	}
+	return r.probeRead()
+}
+
+func (r *readerAt) probeRead() error {
+	now := time.Now()
+	if _, err := r.files.Probe(r.ctx, r.path, "read"); err != nil {
+		r.dropBuffers()
+		return r.fs.fail("read", err)
+	}
+	if r.ctx.Err() != nil || time.Since(now) >= readRecheckInterval {
+		r.dropBuffers()
+		return sftp.ErrSSHFxFailure
+	}
+	r.verified = now
+	return nil
+}
+
 // skipTo reads the open stream forward to pos and keeps the bytes it passes.
 // If the stream breaks, it is dropped and the caller reopens at pos.
 func (r *readerAt) skipTo(pos int64) {
@@ -153,46 +248,67 @@ func (r *readerAt) skipTo(pos int64) {
 
 // hold keeps skipped bytes, dropping the oldest when over the cap.
 func (r *readerAt) hold(off int64, data []byte) {
-	r.held = append(r.held, heldRange{off: off, data: data})
+	buffer := &heldBuffer{bytes: len(data), refs: 1}
+	r.held = append(r.held, heldRange{off: off, data: data, buffer: buffer})
 	r.heldBytes += len(data)
-	for r.heldBytes > maxHeldBytes && len(r.held) > 0 {
-		r.heldBytes -= len(r.held[0].data)
-		r.held = r.held[1:]
+	r.trimHeld()
+}
+
+func (r *readerAt) trimHeld() {
+	for r.heldBytes > maxHeldBytes || len(r.held) > maxHeldRanges {
+		r.removeHeld(0)
 	}
 }
 
-// takeHeld serves p at off from one held range that covers all of it, and
-// keeps whatever is left of that range. It reports whether it served p.
-func (r *readerAt) takeHeld(p []byte, off int64) bool {
-	end := off + int64(len(p))
-	for i, h := range r.held {
-		hEnd := h.off + int64(len(h.data))
-		if off < h.off || end > hEnd {
-			continue
-		}
-		copy(p, h.data[off-h.off:end-h.off])
-		rest := make([]heldRange, 0, len(r.held)+1)
-		rest = append(rest, r.held[:i]...)
-		if off > h.off {
-			rest = append(rest, heldRange{off: h.off, data: h.data[:off-h.off]})
-		}
-		if end < hEnd {
-			rest = append(rest, heldRange{off: end, data: h.data[end-h.off:]})
-		}
-		rest = append(rest, r.held[i+1:]...)
-		r.held = rest
-		r.heldBytes -= len(p)
-		return true
+func (r *readerAt) removeHeld(i int) {
+	buffer := r.held[i].buffer
+	buffer.refs--
+	if buffer.refs == 0 {
+		r.heldBytes -= buffer.bytes
 	}
-	return false
+	r.held = slices.Delete(r.held, i, i+1)
+}
+
+func (r *readerAt) heldIndex(off int64, n int) int {
+	for i, h := range r.held {
+		if off >= h.off && off-h.off <= int64(len(h.data)-n) {
+			return i
+		}
+	}
+	return -1
+}
+
+// takeHeld consumes a read wholly inside range i, retaining its unused parts.
+func (r *readerAt) takeHeld(i int, p []byte, off int64) {
+	h := r.held[i]
+	start := int(off - h.off)
+	end := start + len(p)
+	copy(p, h.data[start:end])
+	switch {
+	case start == 0 && end == len(h.data):
+		r.removeHeld(i)
+	case start == 0:
+		r.held[i].off += int64(end)
+		r.held[i].data = h.data[end:]
+	case end == len(h.data):
+		r.held[i].data = h.data[:start]
+	default:
+		r.held[i].data = h.data[:start]
+		h.buffer.refs++
+		tail := heldRange{off: h.off + int64(end), data: h.data[end:], buffer: h.buffer}
+		r.held = slices.Insert(r.held, i+1, tail)
+		r.trimHeld()
+	}
 }
 
 // open starts a download at pos. An offset the API rejects with 416 is end of
 // file, not an error.
 func (r *readerAt) open(pos int64) error {
 	r.dropCur()
+	started := time.Now()
 	body, err := r.files.Download(r.ctx, r.path, pos)
 	if err != nil {
+		r.dropBuffers()
 		if errors.Is(err, apiclient.ErrBadOffset) {
 			return io.EOF
 		}
@@ -200,6 +316,7 @@ func (r *readerAt) open(pos int64) error {
 	}
 	r.cur = body
 	r.pos = pos
+	r.verified = started
 	return nil
 }
 
@@ -211,6 +328,12 @@ func (r *readerAt) dropCur() {
 	}
 }
 
+func (r *readerAt) dropBuffers() {
+	r.dropCur()
+	r.held = nil
+	r.heldBytes = 0
+}
+
 // Close ends the read and releases the transfer slot. It is idempotent.
 func (r *readerAt) Close() error {
 	r.mu.Lock()
@@ -219,7 +342,7 @@ func (r *readerAt) Close() error {
 		return nil
 	}
 	r.closed = true
-	r.dropCur()
+	r.dropBuffers()
 	r.release()
 	return nil
 }
