@@ -86,18 +86,9 @@ func monitoringTLS(dir string) (*tls.Config, error) {
 
 // readPart reads the endpoint's certificate and the authority of its install.
 func readPart(dir string) (tls.Certificate, *x509.CertPool, error) {
-	// Kubernetes swaps the "..data" link when it renews a mounted Secret.
-	// Reading behind it keeps the three files from one generation.
-	if generation, err := filepath.EvalSymlinks(filepath.Join(dir, "..data")); err == nil {
-		dir = generation
-	}
-	files := map[string][]byte{}
-	for _, name := range []string{certFile, keyFile, caFile} {
-		data, err := readConfigFile(filepath.Join(dir, name))
-		if err != nil {
-			return tls.Certificate{}, nil, fmt.Errorf("apiclient: certificate %s: %w", filepath.Join(dir, name), err)
-		}
-		files[name] = data
+	files, err := againIfMissing(func() (map[string][]byte, error) { return readPartFiles(dir) })
+	if err != nil {
+		return tls.Certificate{}, nil, err
 	}
 	cert, err := tls.X509KeyPair(files[certFile], files[keyFile])
 	if err != nil {
@@ -108,6 +99,23 @@ func readPart(dir string) (tls.Certificate, *x509.CertPool, error) {
 		return tls.Certificate{}, nil, fmt.Errorf("apiclient: %s holds no certificate", filepath.Join(dir, caFile))
 	}
 	return cert, roots, nil
+}
+
+func readPartFiles(dir string) (map[string][]byte, error) {
+	// Kubernetes swaps the "..data" link when it renews a mounted Secret.
+	// Reading behind it keeps the three files from one generation.
+	if generation, err := filepath.EvalSymlinks(filepath.Join(dir, "..data")); err == nil {
+		dir = generation
+	}
+	files := map[string][]byte{}
+	for _, name := range []string{certFile, keyFile, caFile} {
+		data, err := readConfigFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, fmt.Errorf("apiclient: certificate %s: %w", filepath.Join(dir, name), err)
+		}
+		files[name] = data
+	}
+	return files, nil
 }
 
 // dialPart opens the connection of partTLS.
