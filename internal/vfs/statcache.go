@@ -1,23 +1,20 @@
 package vfs
 
 import (
+	"io/fs"
 	"path"
 	"strings"
 	"time"
 )
 
-// How long an entry learned from a directory listing answers in place of the
-// API. Clients glob by listing a folder and then stat-ing every match one by
-// one (OpenSSH "rm *" does this before it removes anything), so without the
-// cache each glob match costs one API round trip.
+// Clients glob by listing a folder and then stat-ing every match one by
+// one. A cached entry saves an agent round trip for each of those stats.
 const (
 	// statCacheTTL bounds how stale a Stat or Lstat answer may be. It is short
 	// because sizes and times change while a game server runs.
 	statCacheTTL = 5 * time.Second
-	// removeCacheTTL bounds how old the file-or-folder answer that Remove
-	// checks may be. A type change between listing and removal is rare, and the
-	// API delete is never recursive, so a stale answer can at most remove an
-	// empty folder or refuse a file. It covers a long "rm *" run.
+	// Legacy servers also use the listing for Remove's type check during
+	// a long "rm *" run. UID-pinned deletes check the type atomically.
 	removeCacheTTL = 2 * time.Minute
 	// statCacheMax caps the entries kept for one connection. A listing that
 	// would go past it is not cached.
@@ -30,19 +27,36 @@ type cachedStat struct {
 	info     fileInfo
 	at       time.Time
 	servedAt time.Time
+	pinned   bool
 }
 
 // cacheKey names a path inside a server for the stat cache.
 func cacheKey(loc location, p string) string {
-	return loc.namespace + "/" + loc.server + "\x00" + p
+	return loc.namespace + "/" + loc.server + "\x00" + loc.uid + "\x00" + p
 }
 
-// rememberListing records the entries of a listed folder, so the stats that
-// usually follow a listing need no API call.
-func (f *FS) rememberListing(loc location, infos []fileInfo) {
-	now := time.Now()
+// A LIST may race a local write or delete. Mark its start so that a late
+// response cannot put invalidated entries back or extend their lifetime.
+type listingStart struct {
+	at       time.Time
+	revision uint64
+}
+
+func (f *FS) startListing() listingStart {
 	f.statMu.Lock()
 	defer f.statMu.Unlock()
+	return listingStart{at: time.Now(), revision: f.statRevision}
+}
+
+// rememberListing caches metadata only. Stat still checks the current
+// path and UID with the API before returning any pinned entry.
+func (f *FS) rememberListing(loc location, infos []fileInfo, start listingStart) {
+	f.statMu.Lock()
+	defer f.statMu.Unlock()
+	if f.statRevision != start.revision {
+		return
+	}
+	now := time.Now()
 	// A new listing replaces the folder's earlier entries, so a file that has
 	// gone since is no longer answered from the cache, and the folder's own
 	// entries do not count twice against the cap.
@@ -51,18 +65,28 @@ func (f *FS) rememberListing(loc location, infos []fileInfo) {
 		dir += "/"
 	}
 	for k, c := range f.stats {
-		if now.Sub(c.at) >= removeCacheTTL || (strings.HasPrefix(k, dir) && !strings.Contains(k[len(dir):], "/")) {
+		lifetime := removeCacheTTL
+		if c.pinned {
+			lifetime = statCacheTTL
+		}
+		if now.Sub(c.at) >= lifetime || (strings.HasPrefix(k, dir) && !strings.Contains(k[len(dir):], "/")) {
 			delete(f.stats, k)
 		}
 	}
-	if len(f.stats)+len(infos) > statCacheMax {
+	if len(f.stats)+len(infos) > statCacheMax || now.Sub(start.at) >= removeCacheTTL ||
+		(loc.uid != "" && now.Sub(start.at) >= statCacheTTL) {
 		return
 	}
 	if f.stats == nil {
 		f.stats = make(map[string]cachedStat, len(infos))
 	}
 	for _, info := range infos {
-		f.stats[cacheKey(loc, path.Join(loc.rest, info.name))] = cachedStat{info: info, at: now}
+		// A scoped listing may include a directory name only to lead to
+		// a visible descendant. A real stat needs the complete metadata.
+		if loc.uid != "" && info.IsDir() && info.modTime.IsZero() {
+			continue
+		}
+		f.stats[cacheKey(loc, path.Join(loc.rest, info.name))] = cachedStat{info: info, at: start.at, pinned: loc.uid != ""}
 	}
 }
 
@@ -77,14 +101,23 @@ func (f *FS) cachedInfo(loc location, maxAge time.Duration) (fileInfo, bool) {
 	return c.info, true
 }
 
+// A successful typed unlink needs only one map deletion, even in a
+// directory containing thousands of matches.
+func (f *FS) forgetFile(loc location) {
+	f.statMu.Lock()
+	defer f.statMu.Unlock()
+	f.statRevision++
+	delete(f.stats, cacheKey(loc, loc.rest))
+}
+
 // serveCached is cachedInfo for a Stat or Lstat answer: it notes that the
 // client was told this entry, for servedOwner.
-func (f *FS) serveCached(loc location) (fileInfo, bool) {
+func (f *FS) serveCached(loc location, follow bool) (fileInfo, bool) {
 	key := cacheKey(loc, loc.rest)
 	f.statMu.Lock()
 	defer f.statMu.Unlock()
 	c, ok := f.stats[key]
-	if !ok || time.Since(c.at) >= statCacheTTL {
+	if !ok || time.Since(c.at) >= statCacheTTL || follow && c.info.mode&fs.ModeSymlink != 0 {
 		return fileInfo{}, false
 	}
 	c.servedAt = time.Now()
@@ -125,6 +158,7 @@ func (f *FS) forget(loc location) {
 	key := cacheKey(loc, loc.rest)
 	f.statMu.Lock()
 	defer f.statMu.Unlock()
+	f.statRevision++
 	for k := range f.stats {
 		if k == key || strings.HasPrefix(k, key+"/") {
 			delete(f.stats, k)

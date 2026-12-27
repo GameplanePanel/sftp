@@ -511,7 +511,7 @@ func TestSessionExtensionsRoundTrip(t *testing.T) {
 		Token:     "gpsftp_x",
 		ExpiresAt: time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC),
 		User:      "alice",
-		Target:    &apiclient.Target{Namespace: "mods", Server: "survival"},
+		Target:    &apiclient.Target{Namespace: "mods", Server: "survival", UID: "server-generation"},
 	}
 	got, err := sessionFromExtensions(sessionExtensions(want))
 	if err != nil {

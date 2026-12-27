@@ -76,6 +76,9 @@ type Edit struct {
 	f    *Files
 	path string
 	id   string
+	// OpenSize is the size of the copy the agent actually opened. Older
+	// agents omit this field, but cannot serve a UID-pinned edit.
+	OpenSize *int64
 }
 
 // OpenEdit starts an edit session on path. keep starts from the file's
@@ -88,9 +91,14 @@ func (f *Files) OpenEdit(ctx context.Context, path string, keep, excl bool) (*Ed
 	}
 	if excl {
 		q.Set("excl", "true")
+	} else if f.uid != "" {
+		// UID-pinned writers choose either an exclusive create or a
+		// replacement. Never turn an intervening deletion into a create.
+		q.Set("existing", "true")
 	}
 	var out struct {
-		ID string `json:"id"`
+		ID   string `json:"id"`
+		Size *int64 `json:"size"`
 	}
 	resp, err := f.c.send(ctx, call{
 		op: "editopen", method: http.MethodPost, endpoint: f.endpoint("editopen"),
@@ -103,7 +111,12 @@ func (f *Files) OpenEdit(ctx context.Context, path string, keep, excl bool) (*Ed
 	if err := decodeJSON(resp.Body, &out); err != nil || out.ID == "" {
 		return nil, &Error{Op: "editopen", Status: resp.StatusCode, Msg: "invalid response body", Err: ErrFailure}
 	}
-	return &Edit{f: f, path: path, id: out.ID}, nil
+	e := &Edit{f: f, path: path, id: out.ID, OpenSize: out.Size}
+	if f.uid != "" && (out.Size == nil || *out.Size < 0 || !keep && *out.Size != 0) {
+		_ = e.Abort(ctx)
+		return nil, &Error{Op: "editopen", Status: resp.StatusCode, Msg: "invalid edit size", Err: ErrFailure}
+	}
+	return e, nil
 }
 
 func (e *Edit) query(extra url.Values) url.Values {
