@@ -23,6 +23,6 @@ FROM gcr.io/distroless/static:nonroot
 WORKDIR /
 COPY --from=build /out/sftp /sftp
 USER 65532:65532
-# SFTP listens on 2222 by default (Helm sftp.port); the Service maps it.
+# SFTP listens on 2222 by default (`port` in the gameplane-sftp chart); the Service maps it.
 EXPOSE 2222
 ENTRYPOINT ["/sftp"]

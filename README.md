@@ -21,4 +21,4 @@ Every flag has a `GAMEPLANE_SFTP_*` environment variable; the flag wins. Require
 
 Clients log in as `<user>` to see every server they may access, or as `<user>+<server>` (or `<user>+<namespace>/<server>`) to open one server directly. There is no shell, command execution or port forwarding. The endpoint works like OpenSSH's `sftp-server`: chmod, times and truncate apply, writes work anywhere in a file, and `df`, `cp`, `fsync`, `ln` and `readlink` work. Links resolve inside the server folder only. Dotfiles are shown, except Gameplane's own (`.gameplane*` and temporary write names).
 
-Gameplane builds and ships the image and the Helm chart (`sftp.enabled`). Lint, tests, coverage and govulncheck for this module run in this repository's own CI.
+Gameplane builds and ships the image and the add-on Helm chart `gameplane-sftp` (`charts/gameplane-sftp/`). Lint, tests, coverage and govulncheck for this module run in this repository's own CI.
