@@ -4,7 +4,7 @@
 
 The **sftp** component [optional] is Gameplane's SFTP endpoint for game server files. Each cluster can run one. A user connects with any SFTP client (FileZilla, WinSCP, `sftp`) using an SSH key or a generated SFTP password from their Gameplane profile, and sees one folder per game server they may access. Logging in as `<user>+<server>` opens one server directly.
 
-The server holds no permissions and mounts no volumes: every login and file operation is sent to the Gameplane API as that user, so roles, ownership, per-cluster grants and the audit log apply exactly as in the dashboard Files tab.
+The server holds no permissions and mounts no volumes: every login and file operation is sent to the Gameplane API as that user, so roles, ownership, per-server access, per-cluster grants and the audit log apply exactly as in the dashboard Files tab.
 
 Status: the server runs (`sftp serve`). The design is spec 040 (`specs/done_040-sftp-access/` in Gameplane).
 
