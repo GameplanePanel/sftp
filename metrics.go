@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,7 +16,7 @@ import (
 // newMetricsServer builds the listener of /metrics, or returns nil without an
 // address. With a certificate folder it is mTLS for the monitoring certificate
 // of the same install; without one it only takes a loopback address.
-func newMetricsServer(addr, pkiDir string, reg prometheus.Gatherer) (*http.Server, error) {
+func newMetricsServer(addr, pkiDir string, reg *prometheus.Registry) (*http.Server, error) {
 	if addr == "" {
 		return nil, nil
 	}
@@ -35,7 +36,17 @@ func newMetricsServer(addr, pkiDir string, reg prometheus.Gatherer) (*http.Serve
 		}
 		return server, nil
 	}
-	config, err := apiclient.MonitoringTLS(pkiDir)
+	refused := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gameplane_tls_refused_callers_total",
+		Help: "Callers turned away because of their certificate, by reason.",
+	}, []string{"reason"})
+	if err := reg.Register(refused); err != nil {
+		return nil, fmt.Errorf("metrics: %w", err)
+	}
+	config, err := apiclient.MonitoringTLS(pkiDir, func(reason, caller string) {
+		slog.Warn("metrics: caller refused", "caller", caller, "reason", reason)
+		refused.WithLabelValues(reason).Inc()
+	})
 	if err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}

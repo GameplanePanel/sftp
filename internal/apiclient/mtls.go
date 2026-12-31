@@ -51,16 +51,17 @@ func partTLS(dir, serverName string) (*tls.Config, error) {
 // MonitoringTLS returns the configuration of the metrics port: it lets in the
 // monitoring certificate of the same install only. The files in dir are read
 // again for every connection, so a renewed certificate needs no restart.
-func MonitoringTLS(dir string) (*tls.Config, error) {
-	config, err := monitoringTLS(dir)
+// onRefused is told about every refused caller, to log and count it.
+func MonitoringTLS(dir string, onRefused func(reason, caller string)) (*tls.Config, error) {
+	config, err := monitoringTLS(dir, onRefused)
 	if err != nil {
 		return nil, err
 	}
-	config.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return monitoringTLS(dir) }
+	config.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return monitoringTLS(dir, onRefused) }
 	return config, nil
 }
 
-func monitoringTLS(dir string) (*tls.Config, error) {
+func monitoringTLS(dir string, onRefused func(reason, caller string)) (*tls.Config, error) {
 	cert, roots, err := readPart(dir)
 	if err != nil {
 		return nil, err
@@ -69,17 +70,16 @@ func monitoringTLS(dir string) (*tls.Config, error) {
 		MinVersion:             tls.VersionTLS13,
 		Certificates:           []tls.Certificate{cert},
 		ClientCAs:              roots,
-		ClientAuth:             tls.RequireAndVerifyClientCert,
+		ClientAuth:             tls.RequestClientCert,
 		NextProtos:             []string{"h2", "http/1.1"},
 		SessionTicketsDisabled: true,
 		VerifyConnection: func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) == 0 {
-				return errors.New("no client certificate")
+			reason, caller := refusal(state.PeerCertificates, roots)
+			if reason == "" {
+				return nil
 			}
-			if role := roleOf(state.PeerCertificates[0]); role != monitoringRole {
-				return fmt.Errorf("the role %q may not read the metrics", role)
-			}
-			return nil
+			onRefused(reason, caller)
+			return fmt.Errorf("the caller %q may not read the metrics: %s", caller, reason)
 		},
 	}, nil
 }

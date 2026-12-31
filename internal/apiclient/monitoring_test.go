@@ -14,7 +14,9 @@ import (
 
 func TestMonitoringTLSLetsInTheMonitoringCertificateOnly(t *testing.T) {
 	ca := newTestCA(t)
-	config, err := MonitoringTLS(ca.folder(t, identityOf("sftp")))
+	type refused struct{ reason, caller string }
+	refusals := make(chan refused, 1)
+	config, err := MonitoringTLS(ca.folder(t, identityOf("sftp")), func(reason, caller string) { refusals <- refused{reason, caller} })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,19 +58,29 @@ func TestMonitoringTLSLetsInTheMonitoringCertificateOnly(t *testing.T) {
 	if err := scrape(); err == nil {
 		t.Error("a caller without a certificate was let in")
 	}
-	for name, cert := range map[string]tls.Certificate{
-		"another part": as(ca, identityOf("web")), "no identity": as(ca, ""),
-		"another install": as(newTestCA(t), identityOf("monitoring")),
+	if got := <-refusals; got != (refused{reason: refusedNoCertificate}) {
+		t.Errorf("no certificate: told %+v", got)
+	}
+	for name, tc := range map[string]struct {
+		cert   tls.Certificate
+		reason string
+	}{
+		"another part":    {as(ca, identityOf("web")), refusedRole},
+		"no identity":     {as(ca, ""), refusedRole},
+		"another install": {as(newTestCA(t), identityOf("monitoring")), refusedUnknownAuthority},
 	} {
-		if err := scrape(cert); err == nil {
-			t.Errorf("%s was let in", name)
+		if err := scrape(tc.cert); err == nil {
+			t.Fatalf("%s was let in", name)
+		}
+		if got := <-refusals; got.reason != tc.reason || name == "another part" && got.caller != identityOf("web") {
+			t.Errorf("%s: told %+v, want the reason %s", name, got, tc.reason)
 		}
 	}
 }
 
 func TestMonitoringTLSNeedsItsFiles(t *testing.T) {
 	dir := newTestCA(t).folder(t, identityOf("sftp"))
-	config, err := MonitoringTLS(dir)
+	config, err := MonitoringTLS(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +90,7 @@ func TestMonitoringTLSNeedsItsFiles(t *testing.T) {
 	if _, err := config.GetConfigForClient(nil); err == nil {
 		t.Error("a missing authority did not fail the handshake")
 	}
-	if _, err := MonitoringTLS(dir); err == nil {
+	if _, err := MonitoringTLS(dir, nil); err == nil {
 		t.Error("a folder without the authority was accepted")
 	}
 }
