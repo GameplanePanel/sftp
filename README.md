@@ -13,11 +13,11 @@ Status: the server runs (`sftp serve`). The design is spec 040 (`specs/done_040-
 ```sh
 sftp serve \
   --host-key /etc/sftp/hostkeys \
-  --api-url https://gameplane-api.gameplane.svc:8080 \
+  --api-url https://gameplane-api.gameplane-system.svc:8443 --pki-dir /etc/gameplane/pki \
   --service-token-file /etc/sftp/service-token
 ```
 
-Every flag has a `GAMEPLANE_SFTP_*` environment variable; the flag wins. Required: `--host-key` (a key file or a directory of keys, kept stable so clients can verify it), `--api-url`, `--service-token-file`. Optional: `--listen` (`:2222`), `--ca-file`, `--idle-timeout` (`15m`), `--max-sessions-per-user` (`4`), `--max-preauth-connections` (`64`, connections still authenticating; more are closed at once), `--max-preauth-per-ip` (`8`, the same per source IP), `--max-transfers-per-user` (`8`), `--default-namespace` (`gameplane-games`, must match the API), `--metrics-addr` (`127.0.0.1:9102`, unauthenticated so loopback-only by default; empty disables), `--allow-insecure-api` (accept an `http` API URL; only for a hop inside one cluster). The API URL must be `https` otherwise, and redirects are never followed. `sftp version` prints the build version. The full contract is in [`specs.md`](specs.md).
+Every flag has a `GAMEPLANE_SFTP_*` environment variable; the flag wins. Required: `--host-key` (a key file or a directory of keys, kept stable so clients can verify it), `--api-url`, `--service-token-file`. Optional: `--listen` (`:2222`), `--ca-file`, `--idle-timeout` (`15m`), `--max-sessions-per-user` (`4`), `--max-preauth-connections` (`64`, connections still authenticating; more are closed at once), `--max-preauth-per-ip` (`8`, the same per source IP), `--max-transfers-per-user` (`8`), `--default-namespace` (`gameplane-games`, must match the API), `--metrics-addr` (`127.0.0.1:9102`; empty disables, and any address that is not loopback needs `--metrics-pki-dir`, which makes it mTLS), `--pki-dir` (the endpoint's own certificate, for the API of the same install). The API URL must be `https`, and redirects are never followed. `sftp version` prints the build version. The full contract is in [`specs.md`](specs.md).
 
 Clients log in as `<user>` to see every server they may access, or as `<user>+<server>` (or `<user>+<namespace>/<server>`) to open one server directly. There is no shell, command execution or port forwarding. The endpoint works like OpenSSH's `sftp-server`: chmod, times and truncate apply, writes work anywhere in a file, and `df`, `cp`, `fsync`, `ln` and `readlink` work. Links resolve inside the server folder only. Dotfiles are shown, except Gameplane's own (`.gameplane*` and temporary write names).
 

@@ -87,18 +87,18 @@ func (e *Error) Unwrap() error { return e.Err }
 // Config configures a Client.
 type Config struct {
 	// BaseURL is the API origin, for example https://gameplane-api.gameplane.svc:8080.
-	// A trailing slash is trimmed. It must use https unless AllowInsecureHTTP
-	// is set.
+	// A trailing slash is trimmed. It must use https.
 	BaseURL string
-	// AllowInsecureHTTP lets New accept an http:// BaseURL. The service token,
-	// passwords and session tokens then cross the network in clear text, so
-	// set it only when the hop never leaves a trusted network, such as the
-	// pod network between the SFTP pod and the API Service of one cluster.
-	AllowInsecureHTTP bool
+	// PKIDir is set for the API of the same install: the folder with the
+	// endpoint's own certificate and the install's authority (tls.crt,
+	// tls.key, ca.crt). Empty means a panel reached at its public address,
+	// without a client certificate.
+	PKIDir string
 	// ServiceToken is the contents of the service token file, trimmed. It is
 	// used only for Login and CheckSessions.
 	ServiceToken string
-	// CAFile is an optional PEM bundle appended to the system roots.
+	// CAFile is an optional PEM bundle appended to the system roots. It does
+	// not go with PKIDir, where the install's authority alone is trusted.
 	CAFile string
 }
 
@@ -112,7 +112,8 @@ type Client struct {
 }
 
 // New builds a Client with a TLS 1.2+ transport that verifies the API's
-// certificate. BaseURL must be https unless AllowInsecureHTTP is set. CAFile,
+// certificate, or, with PKIDir, one that also shows the endpoint's own
+// certificate and checks that the API answers. BaseURL must be https. CAFile,
 // when set, must hold at least one PEM certificate. Redirects are never
 // followed: a redirected request fails, so credentials are never re-sent to
 // another URL.
@@ -121,21 +122,33 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u, _ := url.Parse(base); u.Scheme == "http" && !cfg.AllowInsecureHTTP {
-		return nil, errors.New("apiclient: base URL must use https (http needs AllowInsecureHTTP)")
+	if u, _ := url.Parse(base); u.Scheme != "https" {
+		return nil, errors.New("apiclient: base URL must use https")
+	}
+	if cfg.PKIDir != "" && cfg.CAFile != "" {
+		return nil, errors.New("apiclient: a CA file cannot be used with the install's own certificates")
 	}
 	pool, err := loadCAPool(cfg.CAFile)
 	if err != nil {
 		return nil, err
 	}
+	dialer := &net.Dialer{Timeout: defaultTimeout, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
-		DialContext:         (&net.Dialer{Timeout: defaultTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:         dialer.DialContext,
 		ForceAttemptHTTP2:   true,
 		MaxIdleConns:        100,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
+	}
+	if cfg.PKIDir != "" {
+		if _, err := partTLS(cfg.PKIDir, ""); err != nil {
+			return nil, err
+		}
+		// The API is in the same cluster: never through a proxy.
+		tr.Proxy = nil
+		tr.DialTLSContext = dialPart(cfg.PKIDir, dialer)
 	}
 	// Streaming calls (Download and Stream) use the second client and are
 	// bounded by their context only.

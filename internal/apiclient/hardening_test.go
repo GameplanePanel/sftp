@@ -12,18 +12,11 @@ import (
 	"testing"
 )
 
-func TestNewRequiresHTTPSByDefault(t *testing.T) {
+func TestNewRequiresHTTPS(t *testing.T) {
 	for _, raw := range []string{"http://gameplane-api.gameplane.svc", "HTTP://gameplane-api.gameplane.svc", " Http://api.example/ "} {
 		if _, err := New(Config{BaseURL: raw}); err == nil {
-			t.Errorf("New(%q) accepted an http base URL without AllowInsecureHTTP", raw)
+			t.Errorf("New(%q) accepted an http base URL", raw)
 		}
-	}
-	c, err := New(Config{BaseURL: "http://gameplane-api.gameplane.svc", AllowInsecureHTTP: true})
-	if err != nil {
-		t.Fatalf("New with AllowInsecureHTTP: %v", err)
-	}
-	if c.baseURL != "http://gameplane-api.gameplane.svc" {
-		t.Errorf("baseURL = %q", c.baseURL)
 	}
 }
 

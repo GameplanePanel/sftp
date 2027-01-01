@@ -23,5 +23,8 @@ jobs:
   ci:
     uses: GameplanePanel/Gameplane/.github/workflows/go-component.yaml@cc95364de8ef6452112edca063b94a0556617f2f # master
     with:
+      # The endpoint's side of Gameplane#1463, whose chart serves its metrics over mTLS.
+      # Remove this once that pull request is on Gameplane's master.
+      gameplane-ref: 70e2e10eaeb5b42ea08291fa35b44422beb07240
       # This repo is the sftp/ submodule in Gameplane; the Dockerfile copies sftp/...
       path: sftp

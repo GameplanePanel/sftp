@@ -24,7 +24,6 @@ import (
 	"github.com/GameplanePanel/gameplane/sftp/internal/vfs"
 	"github.com/pkg/sftp"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // Version is set at build time with -ldflags "-X main.Version=...".
@@ -37,9 +36,9 @@ var errUsage = errors.New("usage: sftp serve [flags] | sftp version")
 // overrides its variable, and the variable overrides the default.
 const (
 	defaultListen = ":2222"
-	// The metrics listener is loopback-only by default: it has no
-	// authentication, so exposing it is an explicit choice (the chart binds
-	// it to the pod address only when a scrape is configured).
+	// The metrics listener is loopback-only by default: any other address
+	// needs a certificate (the chart binds it to the pod address only when a
+	// scrape is configured).
 	defaultMetricsAddr         = "127.0.0.1:9102"
 	defaultIdleTimeout         = 15 * time.Minute
 	defaultMaxSessionsPerUser  = 4
@@ -52,13 +51,14 @@ const (
 	envAPIURL              = "GAMEPLANE_SFTP_API_URL"
 	envSvcAuthFile         = "GAMEPLANE_SFTP_SERVICE_TOKEN_FILE"
 	envCAFile              = "GAMEPLANE_SFTP_CA_FILE"
-	envAllowInsecureAPI    = "GAMEPLANE_SFTP_ALLOW_INSECURE_API"
+	envPKIDir              = "GAMEPLANE_SFTP_PKI_DIR"
 	envIdleTimeout         = "GAMEPLANE_SFTP_IDLE_TIMEOUT"
 	envMaxSessionsPerUser  = "GAMEPLANE_SFTP_MAX_SESSIONS_PER_USER"
 	envMaxTransfersPerUser = "GAMEPLANE_SFTP_MAX_TRANSFERS_PER_USER"
 	envMaxPreAuth          = "GAMEPLANE_SFTP_MAX_PREAUTH_CONNECTIONS"
 	envMaxPreAuthPerIP     = "GAMEPLANE_SFTP_MAX_PREAUTH_PER_IP"
 	envMetricsAddr         = "GAMEPLANE_SFTP_METRICS_ADDR"
+	envMetricsPKIDir       = "GAMEPLANE_SFTP_METRICS_PKI_DIR"
 	envDefaultNamespace    = "GAMEPLANE_SFTP_DEFAULT_NAMESPACE"
 
 	metricsShutdownTimeout = 5 * time.Second
@@ -105,8 +105,9 @@ type serveConfig struct {
 	APIURL           string
 	ServiceTokenFile string
 	CAFile           string
-	// AllowInsecureAPI accepts an http:// API URL. Off by default.
-	AllowInsecureAPI   bool
+	// PKIDir holds the endpoint's own certificate, for the API of the same
+	// install. Empty for a panel reached at its public address.
+	PKIDir             string
 	IdleTimeout        time.Duration
 	MaxSessionsPerUser int
 	// MaxTransfersPerUser is handed to the virtual file system's per-user
@@ -117,6 +118,9 @@ type serveConfig struct {
 	// MaxPreAuthPerIP caps those connections per source IP.
 	MaxPreAuthPerIP int
 	MetricsAddr     string
+	// MetricsPKIDir holds the certificate of the metrics port. Without it
+	// /metrics is served on a loopback address only.
+	MetricsPKIDir string
 	// DefaultNamespace is the namespace shown as /<server> at the top of a
 	// tree login. It must match the API's default games namespace.
 	DefaultNamespace string
@@ -147,26 +151,23 @@ func parseServeConfig(args []string, getenv func(string) string, errOut io.Write
 	if err != nil {
 		return serveConfig{}, err
 	}
-	allowInsecure, err := envBool(getenv, envAllowInsecureAPI)
-	if err != nil {
-		return serveConfig{}, err
-	}
 
 	var c serveConfig
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.StringVar(&c.Listen, "listen", envString(getenv, envListen, defaultListen), "address to accept SSH connections on")
 	fs.StringVar(&c.HostKeyPath, "host-key", getenv(envHostKey), "host key file or directory (required)")
-	fs.StringVar(&c.APIURL, "api-url", getenv(envAPIURL), "Gameplane API base URL, for example https://gameplane-api.gameplane.svc:8080 (required)")
+	fs.StringVar(&c.APIURL, "api-url", getenv(envAPIURL), "Gameplane API base URL, for example https://gameplane-api.gameplane-system.svc:8443 (required)")
 	fs.StringVar(&c.ServiceTokenFile, "service-token-file", getenv(envSvcAuthFile), "file holding the service token (required)")
 	fs.StringVar(&c.CAFile, "ca-file", getenv(envCAFile), "optional PEM bundle of extra CA certificates for the API")
-	fs.BoolVar(&c.AllowInsecureAPI, "allow-insecure-api", allowInsecure, "accept an http:// API URL; credentials then cross the network unencrypted (only for a hop inside one cluster's pod network)")
+	fs.StringVar(&c.PKIDir, "pki-dir", getenv(envPKIDir), "folder with the endpoint's own certificate (tls.crt, tls.key, ca.crt), for the API of the same install; leave empty for a panel reached at its public address")
 	fs.DurationVar(&c.IdleTimeout, "idle-timeout", idle, "close a connection with no traffic for this long")
 	fs.IntVar(&c.MaxSessionsPerUser, "max-sessions-per-user", maxSessions, "concurrent SSH connections allowed per user")
 	fs.IntVar(&c.MaxTransfersPerUser, "max-transfers-per-user", maxTransfers, "concurrent file transfers allowed per user")
 	fs.IntVar(&c.MaxPreAuth, "max-preauth-connections", maxPreAuth, "concurrent connections allowed before authentication finishes; more are closed at once")
 	fs.IntVar(&c.MaxPreAuthPerIP, "max-preauth-per-ip", maxPreAuthIP, "concurrent connections allowed per source IP before authentication finishes; more are closed at once")
 	fs.StringVar(&c.MetricsAddr, "metrics-addr", envString(getenv, envMetricsAddr, defaultMetricsAddr), "address for /metrics; empty disables it")
+	fs.StringVar(&c.MetricsPKIDir, "metrics-pki-dir", getenv(envMetricsPKIDir), "folder with the endpoint's own certificate (tls.crt, tls.key, ca.crt): /metrics is then mTLS, for the monitoring certificate of the same install; required when --metrics-addr is not a loopback address")
 	fs.StringVar(&c.DefaultNamespace, "default-namespace", envString(getenv, envDefaultNamespace, vfs.DefaultNamespace), "namespace whose servers appear as /<server>; must match the API's default games namespace")
 	if err := fs.Parse(args); err != nil {
 		return serveConfig{}, fmt.Errorf("serve: %w", err)
@@ -209,18 +210,6 @@ func envString(getenv func(string) string, key, def string) string {
 	return def
 }
 
-func envBool(getenv func(string) string, key string) (bool, error) {
-	v := getenv(key)
-	if v == "" {
-		return false, nil
-	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		return false, fmt.Errorf("%s: %w", key, err)
-	}
-	return b, nil
-}
-
 func envDuration(getenv func(string) string, key string, def time.Duration) (time.Duration, error) {
 	v := getenv(key)
 	if v == "" {
@@ -261,7 +250,7 @@ func runServe(args []string, getenv func(string) string, errOut io.Writer) error
 	if err != nil {
 		return err
 	}
-	api, err := apiclient.New(apiclient.Config{BaseURL: cfg.APIURL, ServiceToken: token, CAFile: cfg.CAFile, AllowInsecureHTTP: cfg.AllowInsecureAPI})
+	api, err := apiclient.New(apiclient.Config{BaseURL: cfg.APIURL, ServiceToken: token, CAFile: cfg.CAFile, PKIDir: cfg.PKIDir})
 	if err != nil {
 		return fmt.Errorf("api client: %w", err)
 	}
@@ -296,6 +285,10 @@ func runServe(args []string, getenv func(string) string, errOut io.Writer) error
 	if err != nil {
 		return err
 	}
+	metricsSrv, err := newMetricsServer(cfg.MetricsAddr, cfg.MetricsPKIDir, reg)
+	if err != nil {
+		return err
+	}
 	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.Listen, err)
@@ -304,20 +297,9 @@ func runServe(args []string, getenv func(string) string, errOut io.Writer) error
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var metricsSrv *http.Server
-	if cfg.MetricsAddr != "" {
-		mux := http.NewServeMux()
-		mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-		metricsSrv = &http.Server{
-			Addr:              cfg.MetricsAddr,
-			Handler:           mux,
-			ReadHeaderTimeout: metricsReadHeaderLimit,
-			ReadTimeout:       metricsIOLimit,
-			WriteTimeout:      metricsIOLimit,
-			IdleTimeout:       metricsIOLimit,
-		}
+	if metricsSrv != nil {
 		go func() {
-			if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := serveMetrics(metricsSrv); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				logger.Error("metrics server failed", "err", err)
 			}
 		}()
